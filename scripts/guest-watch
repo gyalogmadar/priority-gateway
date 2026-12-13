@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Cheap watchdog for guest access through the priority gateway.
+# Polls every INTERVAL seconds and exits with a one-line reason as soon as
+# guest requests look stuck or failing, so whoever started it is notified.
+#
+#   guest-watch            run until something looks wrong (exit 1 + reason)
+#
+# Checks (status endpoints and the gateway's own log only, no request content):
+#   - the gateway status endpoint stops answering (2 polls in a row); while the
+#     unit is restarting (draining its open requests) up to RESTART_MAX s instead
+#   - a guest request has been queued for GUEST_QUEUE_MAX s with no guest admitted
+#   - any in-flight request is older than INFLIGHT_MAX s (a stuck or leaked slot)
+#   - the gateway counts more requests in flight than the model server is running,
+#     for MISMATCH_MAX s (a slot taken with nothing behind it)
+#   - the guest peer got ERRORS_MAX or more failures in the last 5 minutes
+#     (matched on the peer= field itself, so a request path cannot fake one)
+set -uo pipefail
+
+# Load guest-watch.conf next to this script (or $GUEST_WATCH_CONF) if present.
+# Values already in the environment win over the file; the file wins over the
+# defaults below. See guest-watch.conf.example. Resolve the script's real
+# location first (through any symlink, or via PATH for a bare name) so the conf
+# is found next to the actual file however it was invoked.
+_gw_self=$(readlink -f -- "$0" 2>/dev/null || command -v -- "$0" 2>/dev/null || printf %s -- "$0")
+_gw_conf=${GUEST_WATCH_CONF:-$(dirname -- "$_gw_self")/guest-watch.conf}
+if [[ -f $_gw_conf ]]; then
+    declare -A _gw_env=()
+    for _gw_v in GATEWAY BACKEND GUEST_PEERS INTERVAL GUEST_QUEUE_MAX INFLIGHT_MAX MISMATCH_MAX ERRORS_MAX RESTART_MAX; do
+        declare -p "$_gw_v" &>/dev/null && _gw_env[$_gw_v]=${!_gw_v}
+    done
+    # shellcheck source=/dev/null
+    source "$_gw_conf"
+    _gw_n=${#_gw_env[@]}
+    if ((_gw_n > 0)); then
+        for _gw_v in "${!_gw_env[@]}"; do
+            printf -v "$_gw_v" '%s' "${_gw_env[$_gw_v]}"
+        done
+    fi
+fi
+
+GATEWAY=${GATEWAY:-http://127.0.0.1:8081}
+BACKEND=${BACKEND:-http://127.0.0.1:18081}
+GUEST_PEERS=${GUEST_PEERS:-}
+INTERVAL=${INTERVAL:-10}
+GUEST_QUEUE_MAX=${GUEST_QUEUE_MAX:-180}
+INFLIGHT_MAX=${INFLIGHT_MAX:-1800}
+MISMATCH_MAX=${MISMATCH_MAX:-120}
+ERRORS_MAX=${ERRORS_MAX:-3}
+RESTART_MAX=${RESTART_MAX:-240}
+
+if [[ -z $GUEST_PEERS ]]; then
+    echo "guest-watch: GUEST_PEERS is not set, so guest failures will not be counted; copy guest-watch.conf.example to guest-watch.conf" >&2
+fi
+
+stop() { echo "$(date +%T) guest-watch: $*"; exit 1; }
+
+misses=0
+restart_since=0
+queued_since=0
+queued_admitted=-1
+mismatch_since=0
+started=$(date +%s)
+echo "$(date +%T) guest-watch: started (every ${INTERVAL}s)"
+while :; do
+    now=$(date +%s)
+    if ! status=$(curl -fsS --max-time 3 "$GATEWAY/gateway/status" 2>/dev/null); then
+        # A graceful restart stops accepting while open requests finish; new
+        # connections wait in the socket's backlog meanwhile.
+        state=$(systemctl --user show -p ActiveState --value priority-gateway.service 2>/dev/null)
+        if [[ $state == deactivating || $state == activating ]]; then
+            ((restart_since == 0)) && { restart_since=$now; echo "$(date +%T) guest-watch: gateway restarting (draining)"; }
+            ((now - restart_since >= RESTART_MAX)) && stop "gateway restart has taken $((now - restart_since))s"
+            sleep "$INTERVAL"
+            continue
+        fi
+        misses=$((misses + 1))
+        ((misses >= 2)) && stop "gateway status unreachable twice in a row (unit ${state:-unknown})"
+        sleep "$INTERVAL"
+        continue
+    fi
+    ((restart_since > 0)) && echo "$(date +%T) guest-watch: gateway back after $((now - restart_since))s"
+    misses=0
+    restart_since=0
+    read -r inflight guest_waiting admitted_guest oldest < <(jq -r '[
+        .inflight_owner + .inflight_guest, .guest_waiting, .admitted_guest,
+        ([.inflight_ages[]?.secs] | max // 0)] | @tsv' <<<"$status" 2>/dev/null)
+    # Only plain numbers ever reach shell arithmetic.
+    for value in "$inflight" "$guest_waiting" "$admitted_guest" "$oldest"; do
+        [[ $value =~ ^[0-9]+$ ]] || stop "unexpected gateway status: $(head -c 300 <<<"$status")"
+    done
+
+    if ((guest_waiting > 0)); then
+        if ((queued_since == 0 || admitted_guest != queued_admitted)); then
+            queued_since=$now
+            queued_admitted=$admitted_guest
+        elif ((now - queued_since >= GUEST_QUEUE_MAX)); then
+            stop "guest queued $((now - queued_since))s with no guest admitted: $(jq -c '{inflight_owner,inflight_guest,owner_waiting,guest_waiting,inflight_ages}' <<<"$status")"
+        fi
+    else
+        queued_since=0
+    fi
+
+    ((oldest >= INFLIGHT_MAX)) && stop "a request has been in flight ${oldest}s: $(jq -c '.inflight_ages' <<<"$status")"
+
+    active=$(curl -fsS --max-time 5 "$BACKEND/metrics" 2>/dev/null | jq -r '.live.slots.active // empty' 2>/dev/null)
+    [[ $active =~ ^[0-9]+$ ]] || active=
+    if [[ -n $active ]] && ((inflight > active)); then
+        ((mismatch_since == 0)) && mismatch_since=$now
+        ((now - mismatch_since >= MISMATCH_MAX)) &&
+            stop "gateway counts $inflight in flight but the backend runs $active, for $((now - mismatch_since))s: $(jq -c '{inflight_owner,inflight_guest,inflight_ages}' <<<"$status")"
+    else
+        mismatch_since=0
+    fi
+
+    # The last 5 minutes, but nothing from before this watchdog started (a
+    # failure already looked at must not stop the next run at once).
+    since=$((now - 300 > started ? now - 300 : started))
+    # Match the log message (right after the level) and the real status field,
+    # never text inside the logged request path: a guest's own path such as
+    # /v1/chat/completions?status=5 or .../refused must not count as a failure.
+    # Paths hold no spaces, so " status=" and " peer=" are always real fields.
+    errors=$(journalctl --user -u priority-gateway.service --since "@$since" --no-pager -o cat 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' |
+        grep -E " peer=($GUEST_PEERS)( |$)" |
+        grep -cE '^[^ ]+ +(INFO|WARN|ERROR) +((rejected|refused):|upstream |queue full|client left|client stopped reading|response passed the total time limit|finished .* status=[^2])')
+    ((errors >= ERRORS_MAX)) && stop "guest had $errors failed or abandoned requests in the last 5 min"
+
+    sleep "$INTERVAL"
+done

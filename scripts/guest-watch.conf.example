@@ -1,0 +1,28 @@
+# guest-watch settings.
+#
+# Copy this file to guest-watch.conf (next to the guest-watch script) and fill
+# in real values; guest-watch.conf is gitignored so they stay out of the repo.
+# Environment variables of the same name override the values set here.
+#
+#   cp guest-watch.conf.example guest-watch.conf
+
+# The gateway's status endpoint and the model server's metrics endpoint.
+GATEWAY=http://127.0.0.1:8081
+BACKEND=http://127.0.0.1:18081
+
+# The guest machine's peer addresses, as a grep -E alternation with the dots
+# escaped. The gateway logs every request with its peer= address; the guest's
+# failures are counted by matching this against that field. Replace with the
+# guest node's Tailscale IPv4 and IPv6 addresses.
+GUEST_PEERS='100\.64\.0\.10|fd7a:115c:a1e0::10'
+
+# Seconds between polls.
+INTERVAL=10
+
+# Thresholds in seconds (ERRORS_MAX is a count); see the guest-watch header for
+# what each one guards.
+GUEST_QUEUE_MAX=180
+INFLIGHT_MAX=1800
+MISMATCH_MAX=120
+ERRORS_MAX=3
+RESTART_MAX=240

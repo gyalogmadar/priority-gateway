@@ -1,0 +1,23 @@
+# Holds the gateway's listening sockets open across restarts: a client that
+# connects while the service restarts waits in the kernel queue instead of being
+# refused. Install: ~/.config/systemd/user/, then
+#   systemctl --user enable priority-gateway.socket
+# Keep these in step with `listen` in ~/.config/priority-gateway/config.toml
+# (the gateway logs a warning when they differ, and serves these).
+[Unit]
+Description=Listening sockets for the priority gateway
+
+[Socket]
+ListenStream=127.0.0.1:8081
+ListenStream=[::1]:8081
+# Example tailnet addresses: replace with this machine's Tailscale IPv4/IPv6
+# and keep them in step with `listen` in config.toml.
+ListenStream=100.64.0.1:8081
+ListenStream=[fd7a:115c:a1e0::1]:8081
+# The Tailscale addresses may not exist yet at login.
+FreeBind=yes
+BindIPv6Only=ipv6-only
+Backlog=1024
+
+[Install]
+WantedBy=sockets.target

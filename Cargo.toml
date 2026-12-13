@@ -1,0 +1,27 @@
+[package]
+name = "priority-gateway"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Priority proxy for the local inference server"
+
+[dependencies]
+bytes = "=1.12.1"
+http = "=1.5.0"
+http-body = "=1.1.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["client", "http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["http1", "tokio"] }
+libc = "=0.2.191"
+pin-project-lite = "=0.2.17"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "=0.8.23"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

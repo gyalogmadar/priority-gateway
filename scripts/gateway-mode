@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Show or switch how the priority gateway shares the model's slots.
+#
+#   gateway-mode            print the current mode
+#   gateway-mode fair       owner and guests get half the slots each (1 + 1 with 2);
+#                           a side's slot is lent out once that side has started
+#                           and finished nothing for lend_after_secs, and comes
+#                           back with the next request that finishes. Running
+#                           requests are never cut, so a side that comes back
+#                           waits for one borrowed request to end: a short
+#                           lend_after_secs wastes less, a long one waits less.
+#   gateway-mode priority   the owner takes every free slot first; guests run
+#                           once the owner has been idle for idle_hold_secs
+#   gateway-mode toggle     switch to the other mode
+#
+# The switch happens live: no restart, and running requests are not touched,
+# only who gets the next free slot. It is also written to the gateway config
+# so it survives a restart.
+set -euo pipefail
+
+url=${PRIORITY_GATEWAY_URL:-http://127.0.0.1:8081}/gateway/mode
+config=${PRIORITY_GATEWAY_CONFIG:-$HOME/.config/priority-gateway/config.toml}
+
+usage() { sed -n '2,18s/^# \{0,1\}//p' "$0"; }
+
+current() {
+    curl -fsS --max-time 5 "$url" | jq -r .mode
+}
+
+case "${1:-}" in
+    "") current; exit 0 ;;
+    fair | priority) want=$1 ;;
+    toggle)
+        now=$(current)
+        case $now in
+            fair) want=priority ;;
+            priority) want=fair ;;
+            *) echo "could not read the current mode (got '$now')" >&2; exit 1 ;;
+        esac
+        ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+# Switching needs the token the gateway writes at start (readable by this user only).
+token_file=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/priority-gateway/control-token
+if ! token=$(cat -- "$token_file" 2>/dev/null) || [[ -z $token ]]; then
+    echo "cannot read the gateway's control token at $token_file (is the gateway running as this user?)" >&2
+    exit 1
+fi
+response=$(curl -sS --max-time 5 -H 'Content-Type: application/json' -H @- \
+    -d "{\"mode\":\"$want\"}" -w '\n%{http_code}' "$url" <<<"X-Gateway-Token: $token")
+code=${response##*$'\n'}
+body=${response%$'\n'*}
+if [[ $code != 200 ]]; then
+    echo "gateway refused the switch (HTTP $code): $body" >&2
+    exit 1
+fi
+
+# Persist: replace the top-level `mode =` line, or add one before the first
+# table. Written in place (not sed -i) so a symlinked config stays a symlink.
+if [[ -f $config ]]; then
+    updated=$(awk -v line="mode = \"$want\"" '
+        /^[[:space:]]*\[/ && !table { table = 1; if (!done) { print line; done = 1 } }
+        !table && /^mode[[:space:]]*=/ { if (!done) { print line; done = 1 }; next }
+        { print }
+        END { if (!done) print line }' "$config")
+    printf '%s\n' "$updated" >"$config"
+else
+    echo "note: no config at $config, so this lasts until the gateway restarts" >&2
+fi
+echo "$want (was $(jq -r .previous <<<"$body"))"
