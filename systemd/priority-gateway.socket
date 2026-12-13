@@ -10,10 +10,10 @@ Description=Listening sockets for the priority gateway
 [Socket]
 ListenStream=127.0.0.1:8081
 ListenStream=[::1]:8081
-# Example tailnet addresses: replace with this machine's Tailscale IPv4/IPv6
-# and keep them in step with `listen` in config.toml.
-ListenStream=100.64.0.1:8081
-ListenStream=[fd7a:115c:a1e0::1]:8081
+# To serve your tailnet, uncomment and put this machine's Tailscale addresses
+# here (`tailscale ip -4`, `tailscale ip -6`), and in `listen` in config.toml.
+#ListenStream=100.x.y.z:8081
+#ListenStream=[fd7a:115c:a1e0::xxxx]:8081
 # The Tailscale addresses may not exist yet at login.
 FreeBind=yes
 BindIPv6Only=ipv6-only

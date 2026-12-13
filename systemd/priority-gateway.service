@@ -1,0 +1,45 @@
+# User service for the priority gateway. Install the binary and config first:
+#
+#   install -Dm755 target/release/priority-gateway ~/.local/bin/priority-gateway
+#   install -Dm600 config.example.toml ~/.config/priority-gateway/config.toml
+#
+# then copy this file to ~/.config/systemd/user/ (see the README for the socket
+# unit and drop-ins). %h is your home directory.
+[Unit]
+Description=Priority gateway in front of local inference
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/priority-gateway %h/.config/priority-gateway/config.toml
+Environment=RUST_LOG=info
+Restart=on-failure
+RestartSec=1
+# Raised to 200 by priority-gateway.service.d/socket.conf, which also lets open
+# requests drain on restart.
+TimeoutStopSec=15
+WorkingDirectory=/
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=8192
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,82 @@
+# priority-gateway configuration. Copy to ~/.config/priority-gateway/config.toml
+# and edit. Only `listen` and `upstream` are required; every other value shown
+# here is the default.
+
+# Where the gateway listens. To serve other devices on your tailnet, add this
+# machine's Tailscale addresses (`tailscale ip -4`, `tailscale ip -6`). When the
+# gateway runs from priority-gateway.socket, the socket unit's ListenStream lines
+# are what it actually listens on: keep the two lists the same.
+listen = [
+    "127.0.0.1:8081",
+    "[::1]:8081",
+    # "100.x.y.z:8081",
+    # "[fd7a:115c:a1e0::xxxx]:8081",
+]
+
+# The inference server: http://<loopback ip>:<port>, no path. It must listen on
+# loopback only, or clients could go around the gateway.
+upstream = "http://127.0.0.1:8080"
+
+# How many requests the server runs at once (llama.cpp: --parallel / -np). Set it
+# to exactly the server's slot count: higher and the server queues requests
+# itself (first come, first served, so priority is lost); lower wastes slots.
+parallelism = 1
+
+# "priority": the owner takes every free slot first; guests run only when no
+# owner request is running or waiting and idle_hold_secs have passed since the
+# owner's last request finished.
+# "fair": owner and guests each get half the slots (the owner gets the odd one).
+# When a side has nothing queued and has neither started nor finished a request
+# for lend_after_secs, its unused share is lent to the other side; the loan comes
+# back with the next request that finishes. Needs parallelism >= 2 (with 1 the
+# gateway logs a warning and runs in priority mode).
+# Switch while running with scripts/gateway-mode.
+mode = "priority"
+idle_hold_secs = 45
+lend_after_secs = 5
+
+# Who is the owner (see "Owner and guests" in the README). Loopback, this
+# machine's own Tailscale addresses, and every device logged in as this
+# machine's Tailscale user are the owner without being listed.
+owner_logins = []          # more Tailscale logins treated as the owner, e.g. "alice@github"
+owner_node_names = []      # devices that are always the owner (e.g. tagged machines)
+guest_node_names = []      # devices that are always guests, even under an owner login
+tailscale_socket = "/run/tailscale/tailscaled.sock"
+
+# Refuse every peer that is neither loopback nor a Tailscale address
+# (100.64.0.0/10, fd7a:115c:a1e0::/48).
+tailnet_only = true
+
+# Requests waiting for a slot, per side. Past these a request gets 429.
+owner_queue_limit = 16
+guest_queue_limit = 4
+
+# The most output tokens a guest's generation may ask for; larger, negative or
+# missing limits are lowered to this. 0 turns the cap off. The owner is never
+# capped.
+guest_max_output_tokens = 65536
+
+# Connections. This machine has its own pool; one remote peer may hold at most
+# max_connections_per_peer. Constraints checked at start:
+#   max_connections >= owner_queue_limit + guest_queue_limit + 8
+#   max_connections_per_peer >= guest_queue_limit + 2
+#   2 * max_connections_per_peer + 8 <= max_connections  (a node has IPv4 + IPv6)
+max_connections = 64
+max_connections_per_peer = 24
+
+# Largest request body accepted (1 KiB to 64 MiB).
+body_limit_bytes = 33554432
+
+# Upstream timeouts, in seconds.
+upstream_connect_timeout_secs = 5
+upstream_headers_timeout_secs = 1800
+upstream_idle_timeout_secs = 1800
+upstream_total_timeout_secs = 7200
+
+# A client that accepts no bytes of its answer for this long is cut off and its
+# slot released.
+client_stall_secs = 60
+
+# On SIGTERM: stop accepting and let open requests (queued ones too) finish for
+# up to this long.
+drain_secs = 180

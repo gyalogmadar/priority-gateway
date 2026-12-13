@@ -1,19 +1,35 @@
 # guest-watch settings.
 #
-# Copy this file to guest-watch.conf (next to the guest-watch script) and fill
-# in real values; guest-watch.conf is gitignored so they stay out of the repo.
-# Environment variables of the same name override the values set here.
+# Copy this file to guest-watch.conf (next to the guest-watch script, or point
+# GUEST_WATCH_CONF at it) and fill in real values; guest-watch.conf is
+# gitignored so they stay out of the repo. Environment variables of the same
+# name override the values set here.
 #
 #   cp guest-watch.conf.example guest-watch.conf
 
-# The gateway's status endpoint and the model server's metrics endpoint.
+# The gateway's base URL (guest-watch reads /gateway/status, so loopback).
 GATEWAY=http://127.0.0.1:8081
-BACKEND=http://127.0.0.1:18081
 
-# The guest machine's peer addresses, as a grep -E alternation with the dots
-# escaped. The gateway logs every request with its peer= address; the guest's
+# The gateway's systemd user unit: its journal is searched for guest failures,
+# and its state tells a graceful restart from an outage.
+UNIT=priority-gateway.service
+
+# How to read the number of requests the model server is running right now:
+# GET $BACKEND$BACKEND_ACTIVE_PATH, then the jq filter BACKEND_ACTIVE_JQ, which
+# must print one number. Used to spot a slot the gateway counts as taken with
+# nothing running behind it. Set any of the three empty to skip that check.
+#
+# llama.cpp (the default; /slots is on unless the server runs with --no-slots):
+BACKEND=http://127.0.0.1:8080
+BACKEND_ACTIVE_PATH=/slots
+BACKEND_ACTIVE_JQ='[.[] | select(.is_processing)] | length'
+# A server with no such endpoint:
+# BACKEND=
+
+# The guest machines' peer addresses, as a grep -E alternation with the dots
+# escaped. The gateway logs every request with its peer= address; the guests'
 # failures are counted by matching this against that field. Replace with the
-# guest node's Tailscale IPv4 and IPv6 addresses.
+# guest nodes' Tailscale IPv4 and IPv6 addresses.
 GUEST_PEERS='100\.64\.0\.10|fd7a:115c:a1e0::10'
 
 # Seconds between polls.

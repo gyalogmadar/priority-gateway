@@ -11,9 +11,15 @@
 #   - a guest request has been queued for GUEST_QUEUE_MAX s with no guest admitted
 #   - any in-flight request is older than INFLIGHT_MAX s (a stuck or leaked slot)
 #   - the gateway counts more requests in flight than the model server is running,
-#     for MISMATCH_MAX s (a slot taken with nothing behind it)
+#     for MISMATCH_MAX s (a slot taken with nothing behind it); needs BACKEND,
+#     BACKEND_ACTIVE_PATH and BACKEND_ACTIVE_JQ to read the server's busy slots,
+#     and is skipped when any of them is empty
 #   - the guest peer got ERRORS_MAX or more failures in the last 5 minutes
-#     (matched on the peer= field itself, so a request path cannot fake one)
+#     (matched on the peer= field itself, so a request path cannot fake one);
+#     read from the journal of the user unit UNIT
+#
+# Needs curl, jq, and systemd's journalctl/systemctl. Settings: see
+# guest-watch.conf.example.
 set -uo pipefail
 
 # Load guest-watch.conf next to this script (or $GUEST_WATCH_CONF) if present.
@@ -25,7 +31,7 @@ _gw_self=$(readlink -f -- "$0" 2>/dev/null || command -v -- "$0" 2>/dev/null || 
 _gw_conf=${GUEST_WATCH_CONF:-$(dirname -- "$_gw_self")/guest-watch.conf}
 if [[ -f $_gw_conf ]]; then
     declare -A _gw_env=()
-    for _gw_v in GATEWAY BACKEND GUEST_PEERS INTERVAL GUEST_QUEUE_MAX INFLIGHT_MAX MISMATCH_MAX ERRORS_MAX RESTART_MAX; do
+    for _gw_v in GATEWAY BACKEND BACKEND_ACTIVE_PATH BACKEND_ACTIVE_JQ UNIT GUEST_PEERS INTERVAL GUEST_QUEUE_MAX INFLIGHT_MAX MISMATCH_MAX ERRORS_MAX RESTART_MAX; do
         declare -p "$_gw_v" &>/dev/null && _gw_env[$_gw_v]=${!_gw_v}
     done
     # shellcheck source=/dev/null
@@ -39,7 +45,11 @@ if [[ -f $_gw_conf ]]; then
 fi
 
 GATEWAY=${GATEWAY:-http://127.0.0.1:8081}
-BACKEND=${BACKEND:-http://127.0.0.1:18081}
+# Default: a llama.cpp server, whose /slots lists each slot with is_processing.
+BACKEND=${BACKEND-http://127.0.0.1:8080}
+BACKEND_ACTIVE_PATH=${BACKEND_ACTIVE_PATH-/slots}
+BACKEND_ACTIVE_JQ=${BACKEND_ACTIVE_JQ-'[.[] | select(.is_processing)] | length'}
+UNIT=${UNIT:-priority-gateway.service}
 GUEST_PEERS=${GUEST_PEERS:-}
 INTERVAL=${INTERVAL:-10}
 GUEST_QUEUE_MAX=${GUEST_QUEUE_MAX:-180}
@@ -66,7 +76,7 @@ while :; do
     if ! status=$(curl -fsS --max-time 3 "$GATEWAY/gateway/status" 2>/dev/null); then
         # A graceful restart stops accepting while open requests finish; new
         # connections wait in the socket's backlog meanwhile.
-        state=$(systemctl --user show -p ActiveState --value priority-gateway.service 2>/dev/null)
+        state=$(systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null)
         if [[ $state == deactivating || $state == activating ]]; then
             ((restart_since == 0)) && { restart_since=$now; echo "$(date +%T) guest-watch: gateway restarting (draining)"; }
             ((now - restart_since >= RESTART_MAX)) && stop "gateway restart has taken $((now - restart_since))s"
@@ -102,8 +112,11 @@ while :; do
 
     ((oldest >= INFLIGHT_MAX)) && stop "a request has been in flight ${oldest}s: $(jq -c '.inflight_ages' <<<"$status")"
 
-    active=$(curl -fsS --max-time 5 "$BACKEND/metrics" 2>/dev/null | jq -r '.live.slots.active // empty' 2>/dev/null)
-    [[ $active =~ ^[0-9]+$ ]] || active=
+    active=
+    if [[ -n $BACKEND && -n $BACKEND_ACTIVE_PATH && -n $BACKEND_ACTIVE_JQ ]]; then
+        active=$(curl -fsS --max-time 5 "$BACKEND$BACKEND_ACTIVE_PATH" 2>/dev/null | jq -r "($BACKEND_ACTIVE_JQ) // empty" 2>/dev/null)
+        [[ $active =~ ^[0-9]+$ ]] || active=
+    fi
     if [[ -n $active ]] && ((inflight > active)); then
         ((mismatch_since == 0)) && mismatch_since=$now
         ((now - mismatch_since >= MISMATCH_MAX)) &&
@@ -119,7 +132,7 @@ while :; do
     # never text inside the logged request path: a guest's own path such as
     # /v1/chat/completions?status=5 or .../refused must not count as a failure.
     # Paths hold no spaces, so " status=" and " peer=" are always real fields.
-    errors=$(journalctl --user -u priority-gateway.service --since "@$since" --no-pager -o cat 2>/dev/null |
+    errors=$(journalctl --user -u "$UNIT" --since "@$since" --no-pager -o cat 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' |
         grep -E " peer=($GUEST_PEERS)( |$)" |
         grep -cE '^[^ ]+ +(INFO|WARN|ERROR) +((rejected|refused):|upstream |queue full|client left|client stopped reading|response passed the total time limit|finished .* status=[^2])')
