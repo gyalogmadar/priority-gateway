@@ -181,6 +181,20 @@ non-object JSON payloads are refused with 400. This stops a reply that never
 ends from holding a guest slot until the context is full. Set it to 0 to turn
 the cap off. The owner is never capped.
 
+## Guest status page
+
+Guests can check whether a slot is free before sending a request:
+
+- `GET /gateway/queue.html` — a plain page that polls the queue and says
+  "A slot is free" or "Busy". Guests paste their guest token on the page;
+  it stays in the browser tab and is only sent to `/gateway/queue`.
+- `GET /gateway/queue` — JSON with only guest-relevant counts: `mode`,
+  `parallelism`, `inflight_guest`, `inflight_owner`, `guest_waiting`,
+  `guest_queue_limit`, `busy`, `owner_idle_secs`, `idle_hold_secs`, and
+  `guest_max_output_tokens`. Guests need a valid `guest_tokens` entry
+  (`Authorization: Bearer <token>`, when configured); the owner needs
+  none. It never exposes `/gateway/status`'s counters or identities.
+
 ## Status and logs
 
 ```sh
