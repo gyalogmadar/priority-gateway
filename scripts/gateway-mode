@@ -58,14 +58,20 @@ if [[ $code != 200 ]]; then
 fi
 
 # Persist: replace the top-level `mode =` line, or add one before the first
-# table. Written in place (not sed -i) so a symlinked config stays a symlink.
+# table. Written via mktemp in the target's directory + atomic mv (resolving
+# any symlink first so a symlinked config stays a symlink).
 if [[ -f $config ]]; then
-    updated=$(awk -v line="mode = \"$want\"" '
+    target=$(readlink -f -- "$config")
+    tmp=$(mktemp "$(dirname -- "$target")/.config.toml.XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    awk -v line="mode = \"$want\"" '
         /^[[:space:]]*\[/ && !table { table = 1; if (!done) { print line; done = 1 } }
         !table && /^mode[[:space:]]*=/ { if (!done) { print line; done = 1 }; next }
         { print }
-        END { if (!done) print line }' "$config")
-    printf '%s\n' "$updated" >"$config"
+        END { if (!done) print line }' "$target" >"$tmp"
+    chmod --reference="$target" "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$target"
+    trap - EXIT
 else
     echo "note: no config at $config, so this lasts until the gateway restarts" >&2
 fi

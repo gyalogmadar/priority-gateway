@@ -1,12 +1,16 @@
 //! HTTP/1.1 reverse proxy.
 //!
-//! GPU-backed calls wait for a scheduler slot. Cheap reads (`/health`, `/v1/models`,
-//! `/slots`, `/metrics`) go around the slots so a health poll cannot take the owner's
-//! place in line. Response bytes are forwarded as they arrive.
+//! GPU-backed calls wait for a scheduler slot. Cheap non-GPU reads, tokenization
+//! endpoints, and owner Web-UI/SSE streams go through a dedicated non-GPU pool
+//! (always after identity, guest-route, and browser origin/host checks) so they
+//! cannot take a GPU slot or jump ahead of GPU scheduling. Response bytes are
+//! forwarded as they arrive.
 //!
-//! Loopback clients also get `GET /gateway/status`, and `GET`/`POST /gateway/mode`
-//! to read or switch the scheduling mode while running.
+//! Loopback clients also get `GET /gateway/status`, `GET`/`POST /gateway/mode`,
+//! and `GET`/`POST /gateway/parallelism` to inspect or adjust the scheduler
+//! while running.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
@@ -16,11 +20,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER};
+use bytes::{Bytes, BytesMut};
+use http::header::{
+    CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER,
+    TRANSFER_ENCODING,
+};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body::Frame;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -32,9 +39,10 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::http_util::{
-    authority_name, cap_output_tokens, content_length, guest_may_use, has_body, is_bypassed,
-    is_safe_origin_form, origin_name, peer_forwarded_for, set_content_length,
-    strip_request_headers, strip_response_headers,
+    authority_name, cap_output_tokens_checked, content_length, guest_may_use, has_body,
+    is_bypassed, is_generation_route, is_non_gpu_route, is_safe_origin_form, origin_name,
+    peer_forwarded_for, set_content_length, strip_request_headers, strip_response_headers,
+    CapError,
 };
 use crate::identity::Identity;
 use crate::limits::ConnLimits;
@@ -45,12 +53,63 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HEADER_BUF: usize = 128 * 1024;
 const BYPASS_LIMIT: usize = 16;
-/// How long a diagnostics read (bypass path) may wait for the upstream's
-/// headers. They answer at once; a stalled one must not keep a bypass permit
-/// for the generation timeout.
+const BYPASS_LOCAL_LIMIT: usize = 32;
+/// How long a non-GPU read/metadata call may wait for the upstream's headers.
+/// They answer at once; a stalled one must not hold a non-GPU permit for the
+/// generation timeout.
 const BYPASS_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
+/// Body/total timeout for short non-GPU metadata, diagnostics, and tokenization
+/// routes (UI SSE streams keep the full upstream idle/total timeouts).
+const BYPASS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Guest generation bodies larger than this are capped on Tokio's blocking pool
+/// so worker threads serving concurrent SSE streams never stall.
+const CAP_OFFLOAD_THRESHOLD: usize = 256 * 1024;
 const RETRY_AFTER_SECS: &str = "60";
 const MODE_BODY_LIMIT: usize = 1024;
+
+struct PeerLogBucket {
+    window_start_ms: u64,
+    used: u64,
+    suppressed: u64,
+}
+
+impl PeerLogBucket {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            window_start_ms: now_ms,
+            used: 0,
+            suppressed: 0,
+        }
+    }
+
+    fn check(&mut self, now_ms: u64) -> Option<u64> {
+        if now_ms.saturating_sub(self.window_start_ms) >= LOG_WINDOW_MS {
+            self.window_start_ms = now_ms;
+            self.used = 0;
+        }
+        if self.used < LOG_BURST {
+            self.used += 1;
+            Some(std::mem::replace(&mut self.suppressed, 0))
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+}
+
+struct LogLimiter {
+    peers: HashMap<IpAddr, PeerLogBucket>,
+    overflow: PeerLogBucket,
+}
+
+impl LogLimiter {
+    fn new() -> Self {
+        Self {
+            peers: HashMap::new(),
+            overflow: PeerLogBucket::new(0),
+        }
+    }
+}
 
 pub struct Stats {
     admitted_owner: AtomicU64,
@@ -60,46 +119,53 @@ pub struct Stats {
     refused_guest_route: AtomicU64,
     refused_web_page: AtomicU64,
     guest_output_capped: AtomicU64,
+    client_stalls: AtomicU64,
     bypass_busy: AtomicU64,
     /// Milliseconds after `started` of the last "bypass busy" warning.
     bypass_busy_warned_ms: AtomicU64,
     started: Instant,
-    log_window_ms: AtomicU64,
-    log_used: AtomicU64,
-    log_suppressed: AtomicU64,
-    /// Diagnostics reads by remote peers, per (peer, path): which upstream
-    /// diagnostics guests actually use (these reads are not logged). Bounded by
-    /// the tailnet peers times the bypass paths.
-    remote_reads: std::sync::Mutex<std::collections::BTreeMap<(IpAddr, &'static str), u64>>,
+    log_limiter: std::sync::Mutex<LogLimiter>,
+    /// Non-GPU reads by remote peers, per (peer, path bucket): which upstream
+    /// diagnostics/metadata routes remote peers use (these reads are not logged).
+    /// Bounded by `REMOTE_READS_MAX`.
+    remote_reads: std::sync::Mutex<BTreeMap<(IpAddr, &'static str), u64>>,
 }
 
-/// Peer-triggered refusal lines: at most LOG_BURST per LOG_WINDOW_MS. A peer that
-/// repeats a refused request must not flood the journal: journald would then
-/// drop this unit's lines, the owner's and the guest watchdog's evidence too.
+/// Peer-triggered refusal lines: at most LOG_BURST per LOG_WINDOW_MS per peer
+/// (bounded to LOG_PEERS_MAX distinct peers). A noisy peer cannot flood the
+/// journal or suppress another peer's refusal logs for `guest-watch`.
 const LOG_BURST: u64 = 20;
+const LOG_PEERS_MAX: usize = 256;
 /// Peer and path pairs counted in `remote_diagnostics_reads`; more are not added.
 const REMOTE_READS_MAX: usize = 256;
 const LOG_WINDOW_MS: u64 = 10_000;
 
 impl Stats {
-    /// Whether a refusal line may be written now; if so, how many were
-    /// suppressed since the last one written.
-    fn log_ok(&self) -> Option<u64> {
+    /// Whether a refusal line for `peer` may be written now; if so, how many
+    /// were suppressed for this peer since the last one written.
+    fn log_ok(&self, peer: IpAddr) -> Option<u64> {
+        let peer = crate::identity::normalize(peer);
         let now = self.started.elapsed().as_millis() as u64;
-        let start = self.log_window_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(start) >= LOG_WINDOW_MS
-            && self
-                .log_window_ms
-                .compare_exchange(start, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.log_used.store(0, Ordering::Relaxed);
+        let mut limiter = self
+            .log_limiter
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(bucket) = limiter.peers.get_mut(&peer) {
+            return bucket.check(now);
         }
-        if self.log_used.fetch_add(1, Ordering::Relaxed) < LOG_BURST {
-            Some(self.log_suppressed.swap(0, Ordering::Relaxed))
+        if limiter.peers.len() >= LOG_PEERS_MAX {
+            limiter
+                .peers
+                .retain(|_, bucket| now.saturating_sub(bucket.window_start_ms) < LOG_WINDOW_MS);
+        }
+        if limiter.peers.len() < LOG_PEERS_MAX {
+            let bucket = limiter
+                .peers
+                .entry(peer)
+                .or_insert_with(|| PeerLogBucket::new(now));
+            bucket.check(now)
         } else {
-            self.log_suppressed.fetch_add(1, Ordering::Relaxed);
-            None
+            limiter.overflow.check(now)
         }
     }
 }
@@ -114,13 +180,12 @@ impl Stats {
             refused_guest_route: AtomicU64::new(0),
             refused_web_page: AtomicU64::new(0),
             guest_output_capped: AtomicU64::new(0),
+            client_stalls: AtomicU64::new(0),
             bypass_busy: AtomicU64::new(0),
             bypass_busy_warned_ms: AtomicU64::new(0),
             started: Instant::now(),
-            log_window_ms: AtomicU64::new(0),
-            log_used: AtomicU64::new(0),
-            log_suppressed: AtomicU64::new(0),
-            remote_reads: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            log_limiter: std::sync::Mutex::new(LogLimiter::new()),
+            remote_reads: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -132,12 +197,15 @@ pub struct Shared {
     pub conns: ConnLimits,
     /// Extra names this machine answers to in `Host`: its system host name.
     host_names: Vec<String>,
-    /// Diagnostics permits: one pool for this machine (the owner's local tools)
-    /// and one for remote peers, so a guest cannot use up the local ones.
+    /// Explicit non-unspecified listen IPs bound by this gateway, recognized
+    /// as our own `Host` even while `tailscaled` status is temporarily absent.
+    listen_ips: Vec<IpAddr>,
+    /// Non-GPU permits: one pool for this machine (owner UI/SSE/local tools)
+    /// and one for remote peers, so a guest cannot exhaust the local pool.
     bypass: Arc<Semaphore>,
     bypass_local: Arc<Semaphore>,
     stats: Stats,
-    /// Needed to switch the mode (see `control`); None disables switching.
+    /// Needed to update mode/parallelism (see `control`); None disables writes.
     control_token: Option<String>,
 }
 
@@ -156,7 +224,7 @@ impl Shared {
                 Some(token)
             }
             Err(err) => {
-                warn!(error = %err, "no control token: switching the mode over HTTP is disabled");
+                warn!(error = %err, "no control token: live mode/parallelism updates over HTTP are disabled");
                 None
             }
         };
@@ -171,12 +239,19 @@ impl Shared {
             config.lend_after,
             config.parallelism,
             config.mode,
-        );
+        )
+        .with_min_owner_reserve(config.min_owner_reserve);
         let conns = ConnLimits::new(config.max_connections, config.max_connections_per_peer);
         let host_names = std::fs::read_to_string("/proc/sys/kernel/hostname")
             .ok()
             .and_then(|name| authority_name(name.trim()))
             .into_iter()
+            .collect();
+        let listen_ips = config
+            .listen
+            .iter()
+            .map(|addr| crate::identity::normalize(addr.ip()))
+            .filter(|ip| !ip.is_unspecified())
             .collect();
         Self {
             config,
@@ -184,8 +259,9 @@ impl Shared {
             identity,
             conns,
             host_names,
+            listen_ips,
             bypass: Arc::new(Semaphore::new(BYPASS_LIMIT)),
-            bypass_local: Arc::new(Semaphore::new(BYPASS_LIMIT)),
+            bypass_local: Arc::new(Semaphore::new(BYPASS_LOCAL_LIMIT)),
             stats: Stats::new(),
             control_token: cfg!(test).then(|| "test-token".to_string()),
         }
@@ -207,8 +283,8 @@ pub async fn serve_socket(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (stream, monitor) = net::prepare_accepted(stream)?;
     let watch = ConnWatch::new();
-    watch.arm(monitor.try_clone()?);
-    let watcher = tokio::spawn(net::watch_peer(monitor, Arc::clone(&watch)));
+    let peer_watch = net::arm_and_watch(&watch, monitor)?;
+    let peer_ip = crate::identity::normalize(peer.ip());
     let service = {
         let shared = Arc::clone(&shared);
         let watch = Arc::clone(&watch);
@@ -216,7 +292,7 @@ pub async fn serve_socket(
             let shared = Arc::clone(&shared);
             let watch = Arc::clone(&watch);
             async move {
-                Ok::<_, std::convert::Infallible>(handle(request, peer.ip(), shared, watch).await)
+                Ok::<_, std::convert::Infallible>(handle(request, peer_ip, shared, watch).await)
             }
         })
     };
@@ -245,7 +321,7 @@ pub async fn serve_socket(
         }
     };
     watch.close();
-    watcher.abort();
+    drop(peer_watch);
     result.map_err(Into::into)
 }
 
@@ -256,16 +332,24 @@ async fn handle(
     watch: Arc<ConnWatch>,
 ) -> Response<GwBody> {
     let method = request.method().clone();
-    if method == Method::CONNECT || method == Method::TRACE {
-        return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", true);
-    }
     let uri = request.uri().clone();
+    if method == Method::CONNECT || method == Method::TRACE {
+        return error_for_path(
+            uri.path(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+            true,
+        );
+    }
     if !is_safe_origin_form(&uri) {
         return json_error(StatusCode::BAD_REQUEST, "bad request target", true);
     }
     let path = uri.path();
     if path == "/gateway/status" {
         if method == Method::GET && peer_is_local(peer) && host_is_local(request.headers()) {
+            if request.headers().contains_key(ORIGIN) {
+                return json_error(StatusCode::FORBIDDEN, "browser requests are refused", true);
+            }
             return status_response(&shared);
         }
         return json_error(StatusCode::NOT_FOUND, "not found", true);
@@ -274,86 +358,142 @@ async fn handle(
         if !peer_is_local(peer) || !host_is_local(request.headers()) {
             return json_error(StatusCode::NOT_FOUND, "not found", true);
         }
+        if request.headers().contains_key(ORIGIN) {
+            return json_error(StatusCode::FORBIDDEN, "browser requests are refused", true);
+        }
         return mode_request(request, peer, &shared, &watch).await;
     }
-
-    let this_machine = shared.identity.is_this_machine(peer);
-    if this_machine {
-        if let Some(response) = refuse_web_page(&request, peer, &shared) {
-            return response;
+    if path == "/gateway/parallelism" {
+        if !peer_is_local(peer) || !host_is_local(request.headers()) {
+            return json_error(StatusCode::NOT_FOUND, "not found", true);
         }
+        if request.headers().contains_key(ORIGIN) {
+            return json_error(StatusCode::FORBIDDEN, "browser requests are refused", true);
+        }
+        return parallelism_request(request, peer, &shared, &watch).await;
     }
 
-    if is_bypassed(&method, path) {
-        if has_body(request.headers()) {
-            return json_error(StatusCode::BAD_REQUEST, "this request takes no body", true);
+    // Authorize peer role, guest route allowlist, and browser Origin/Host
+    // BEFORE non-GPU/bypass dispatch so guests cannot reach `/slots` or
+    // `/metrics` and browsers cannot bypass CSRF checks on remote or bypassed
+    // routes.
+    let role = shared.identity.classify(peer).await;
+    if role == Role::Guest && !guest_may_use(&method, path) {
+        shared
+            .stats
+            .refused_guest_route
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(suppressed) = shared.stats.log_ok(peer) {
+            info!(suppressed, %peer, role = role.as_str(), method = %method, path = %log_path(path), "refused: route not open to guests");
+        }
+        return error_for_path(path, StatusCode::NOT_FOUND, "not found", true);
+    }
+    if let Some(response) = refuse_web_page(&request, peer, &shared) {
+        return response;
+    }
+
+    if is_bypassed(&method, path) || is_non_gpu_route(&method, path) {
+        if matches!(method, Method::GET | Method::HEAD) && has_body(request.headers()) {
+            return error_for_path(
+                path,
+                StatusCode::BAD_REQUEST,
+                "this request takes no body",
+                true,
+            );
         }
         return proxy_now(request, peer, &shared, &watch).await;
     }
 
-    if let Some(response) = reject_declared_length(request.headers(), shared.config.body_limit) {
-        if let Some(suppressed) = shared.stats.log_ok() {
+    if let Some(response) = reject_declared_length(path, request.headers(), shared.config.body_limit)
+    {
+        if let Some(suppressed) = shared.stats.log_ok(peer) {
             info!(suppressed, %peer, path = %log_path(path), status = response.status().as_u16(), "rejected: declared body length");
         }
         return response;
     }
 
-    let role = shared.identity.classify(peer).await;
-    match role {
-        Role::Guest if !guest_may_use(&method, path) => {
-            shared
-                .stats
-                .refused_guest_route
-                .fetch_add(1, Ordering::Relaxed);
-            if let Some(suppressed) = shared.stats.log_ok() {
-                info!(suppressed, %peer, role = role.as_str(), method = %method, path = %log_path(path), "refused: route not open to guests");
-            }
-            return json_error(StatusCode::NOT_FOUND, "not found", true);
+    let cap = shared.config.guest_max_output_tokens;
+    let must_cap =
+        role == Role::Guest && method == Method::POST && cap > 0 && is_generation_route(path);
+    if must_cap && request.headers().contains_key(CONTENT_ENCODING) {
+        if let Some(suppressed) = shared.stats.log_ok(peer) {
+            info!(suppressed, %peer, role = role.as_str(), path = %log_path(path), "rejected: content-encoding on guest generation request");
         }
-        Role::Owner if !this_machine => {
-            if let Some(response) = refuse_web_page(&request, peer, &shared) {
-                return response;
-            }
-        }
-        _ => {}
+        return error_for_path(
+            path,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content-encoding is not supported on guest generation requests",
+            true,
+        );
     }
+
     let reservation = match shared.scheduler.try_reserve(role) {
         Ok(reservation) => reservation,
         Err(_) => {
             shared.stats.rejected_full.fetch_add(1, Ordering::Relaxed);
-            if let Some(suppressed) = shared.stats.log_ok() {
+            if let Some(suppressed) = shared.stats.log_ok(peer) {
                 warn!(suppressed, %peer, role = role.as_str(), path = %log_path(path), "queue full");
             }
-            return json_error(StatusCode::TOO_MANY_REQUESTS, "gateway queue full", true);
+            return error_for_path(
+                path,
+                StatusCode::TOO_MANY_REQUESTS,
+                "gateway queue full",
+                true,
+            );
         }
     };
 
     let (parts, incoming) = request.into_parts();
-    let body = match read_body(incoming, shared.config.body_limit, &watch).await {
+    let body = match read_body_chunks(incoming, shared.config.body_limit, BODY_READ_TIMEOUT, &watch)
+        .await
+    {
         Ok(body) => body,
         Err(err) => {
-            if let Some(suppressed) = shared.stats.log_ok() {
+            if let Some(suppressed) = shared.stats.log_ok(peer) {
                 info!(suppressed, %peer, role = role.as_str(), path = %log_path(parts.uri.path()), reason = ?err, "rejected: request body");
             }
-            return body_error(err);
+            return body_error(parts.uri.path(), err);
         }
     };
-    let cap = shared.config.guest_max_output_tokens;
-    let body = match (role, &parts.method) {
-        (Role::Guest, &Method::POST) if cap > 0 => {
-            match cap_output_tokens(parts.uri.path(), &body, cap) {
-                Some(capped) => {
-                    shared
-                        .stats
-                        .guest_output_capped
-                        .fetch_add(1, Ordering::Relaxed);
-                    debug!(%peer, path = %log_path(parts.uri.path()), cap, "guest output limit set");
-                    Bytes::from(capped)
+
+    let body = if must_cap {
+        let raw = body.into_bytes();
+        let cap_result = if raw.len() > CAP_OFFLOAD_THRESHOLD {
+            let path_owned = parts.uri.path().to_string();
+            let raw_for_cap = raw.clone();
+            tokio::task::spawn_blocking(move || {
+                cap_output_tokens_checked(&path_owned, &raw_for_cap, cap)
+            })
+            .await
+            .map_err(|_| CapError::InvalidJson)
+            .and_then(|res| res)
+        } else {
+            cap_output_tokens_checked(parts.uri.path(), &raw, cap)
+        };
+        match cap_result {
+            Ok(Some(capped)) => {
+                shared
+                    .stats
+                    .guest_output_capped
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!(%peer, path = %log_path(parts.uri.path()), cap, "guest output limit set");
+                BufferedBody::from_bytes(Bytes::from(capped))
+            }
+            Ok(None) => BufferedBody::from_bytes(raw),
+            Err(err) => {
+                if let Some(suppressed) = shared.stats.log_ok(peer) {
+                    info!(suppressed, %peer, role = role.as_str(), path = %log_path(parts.uri.path()), reason = ?err, "rejected: invalid guest generation body");
                 }
-                None => body,
+                return error_for_path(
+                    parts.uri.path(),
+                    StatusCode::BAD_REQUEST,
+                    &err.to_string(),
+                    true,
+                );
             }
         }
-        _ => body,
+    } else {
+        body
     };
 
     let queued_at = Instant::now();
@@ -361,18 +501,18 @@ async fn handle(
         Ok(permit) => permit,
         Err(AdmitError::ClientClosed | AdmitError::Cancelled) => {
             let waited_ms = queued_at.elapsed().as_millis() as u64;
-            if let Some(suppressed) = shared.stats.log_ok() {
+            if let Some(suppressed) = shared.stats.log_ok(peer) {
                 info!(suppressed, %peer, role = role.as_str(), waited_ms, "client left the queue");
             }
-            return json_error(StatusCode::BAD_REQUEST, "client closed", true);
+            return error_for_path(parts.uri.path(), StatusCode::BAD_REQUEST, "client closed", true);
         }
     };
     if watch.is_closed() {
-        if let Some(suppressed) = shared.stats.log_ok() {
+        if let Some(suppressed) = shared.stats.log_ok(peer) {
             info!(suppressed, %peer, role = role.as_str(), "client left as its slot came free");
         }
         permit.give_back_unused();
-        return json_error(StatusCode::BAD_REQUEST, "client closed", true);
+        return error_for_path(parts.uri.path(), StatusCode::BAD_REQUEST, "client closed", true);
     }
 
     match role {
@@ -391,8 +531,59 @@ async fn handle(
         body,
         &watch,
         Some(permit),
+        false,
     )
     .await
+}
+
+fn is_ui_stream_route(path: &str) -> bool {
+    let trimmed = path
+        .strip_suffix('/')
+        .filter(|trimmed| !trimmed.is_empty())
+        .unwrap_or(path);
+    matches!(trimmed, "/api/logs/stream" | "/api/state/stream")
+}
+
+fn remote_read_bucket(path: &str) -> &'static str {
+    let trimmed = path
+        .strip_suffix('/')
+        .filter(|trimmed| !trimmed.is_empty())
+        .unwrap_or(path);
+    match trimmed {
+        "/health" => "/health",
+        "/healthz" => "/healthz",
+        "/metrics" => "/metrics",
+        "/slots" => "/slots",
+        "/status" => "/status",
+        "/v1/status" => "/v1/status",
+        "/props" => "/props",
+        "/v1/props" => "/v1/props",
+        "/models" => "/models",
+        "/v1/models" => "/v1/models",
+        "/api/v1/models" => "/api/v1/models",
+        "/api/tags" => "/api/tags",
+        "/api/version" => "/api/version",
+        "/api/extra/version" => "/api/extra/version",
+        "/version" => "/version",
+        "/api/show" => "/api/show",
+        "/v1/messages/count_tokens" => "/v1/messages/count_tokens",
+        "/tokenize" => "/tokenize",
+        "/detokenize" => "/detokenize",
+        "/apply-template" => "/apply-template",
+        "/api/extra/tokencount" => "/api/extra/tokencount",
+        "/api/logs" => "/api/logs",
+        "/api/logs/stream" => "/api/logs/stream",
+        "/api/state/stream" => "/api/state/stream",
+        "/api/monitor" => "/api/monitor",
+        "/v1/vram" => "/v1/vram",
+        "/v1/trace" => "/v1/trace",
+        "/api/pricing" => "/api/pricing",
+        "/" => "/",
+        _ if trimmed.starts_with("/v1/models/") => "/v1/models/*",
+        _ if trimmed.starts_with("/models/") => "/models/*",
+        _ if trimmed == "/web" || trimmed.starts_with("/web/") => "/web/*",
+        _ => "other",
+    }
 }
 
 async fn proxy_now(
@@ -401,29 +592,23 @@ async fn proxy_now(
     shared: &Arc<Shared>,
     watch: &Arc<ConnWatch>,
 ) -> Response<GwBody> {
-    if let Some(response) = reject_declared_length(request.headers(), shared.config.body_limit) {
+    let path = request.uri().path();
+    if let Some(response) = reject_declared_length(path, request.headers(), shared.config.body_limit)
+    {
         return response;
     }
     let this_machine = shared.identity.is_this_machine(peer);
     if !this_machine {
-        let path: &'static str = match request.uri().path() {
-            "/health" => "/health",
-            "/healthz" => "/healthz",
-            "/metrics" => "/metrics",
-            "/slots" => "/slots",
-            "/props" => "/props",
-            "/v1/models" => "/v1/models",
-            _ => "/v1/models/*",
-        };
+        let bucket = remote_read_bucket(path);
         let mut reads = shared
             .stats
             .remote_reads
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if let Some(count) = reads.get_mut(&(peer, path)) {
+        if let Some(count) = reads.get_mut(&(peer, bucket)) {
             *count += 1;
         } else if reads.len() < REMOTE_READS_MAX {
-            reads.insert((peer, path), 1);
+            reads.insert((peer, bucket), 1);
         }
     }
     let pool = if this_machine {
@@ -446,27 +631,18 @@ async fn proxy_now(
                     .compare_exchange(last, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
-                warn!(%peer, path = %log_path(request.uri().path()), busy_total = busy, "bypass busy: diagnostics permits all taken");
+                warn!(%peer, path = %log_path(path), busy_total = busy, "bypass busy: non-GPU permits all taken");
             }
-            return json_error(StatusCode::SERVICE_UNAVAILABLE, "gateway is busy", true);
+            return error_for_path(path, StatusCode::SERVICE_UNAVAILABLE, "gateway is busy", true);
         }
     };
+    let long_non_gpu = is_ui_stream_route(path);
     let (parts, incoming) = request.into_parts();
-    let body = match read_body(incoming, shared.config.body_limit, watch).await {
+    let body_timeout = BODY_READ_TIMEOUT.min(BYPASS_BODY_TIMEOUT);
+    let body = match read_body_chunks(incoming, shared.config.body_limit, body_timeout, watch).await
+    {
         Ok(body) => body,
-        Err(BodyRead::TooLarge) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds gateway limit",
-                true,
-            )
-        }
-        Err(BodyRead::Timeout) => {
-            return json_error(StatusCode::REQUEST_TIMEOUT, "request body timed out", true)
-        }
-        Err(BodyRead::Closed | BodyRead::Bad) => {
-            return json_error(StatusCode::BAD_REQUEST, "bad request body", true)
-        }
+        Err(err) => return body_error(parts.uri.path(), err),
     };
     proxy_buffered(
         shared,
@@ -477,21 +653,69 @@ async fn proxy_now(
         body,
         watch,
         None,
+        long_non_gpu,
     )
     .await
     .hold_bypass(bypass)
 }
 
+/// RAII drop guard for an upstream socket and its hyper connection driver task.
+/// Held as soon as `dial_upstream` succeeds so cancellation or panic during
+/// `handshake` or `headers_wait` always shuts down the upstream socket and
+/// aborts the driver task before the scheduler `Permit` drops.
+struct UpstreamGuard {
+    killer: Option<std::net::TcpStream>,
+    connection: Option<tokio::task::JoinHandle<()>>,
+    armed: bool,
+}
+
+impl UpstreamGuard {
+    fn new(killer: std::net::TcpStream) -> Self {
+        Self {
+            killer: Some(killer),
+            connection: None,
+            armed: true,
+        }
+    }
+
+    fn set_connection(&mut self, connection: tokio::task::JoinHandle<()>) {
+        self.connection = Some(connection);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn abort_now(&mut self) {
+        self.armed = false;
+        if let Some(killer) = self.killer.take() {
+            let _ = killer.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(connection) = self.connection.take() {
+            connection.abort();
+        }
+    }
+}
+
+impl Drop for UpstreamGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort_now();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn proxy_buffered(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     peer: IpAddr,
     method: Method,
     uri: &Uri,
     headers: http::HeaderMap,
-    body: Bytes,
+    body: BufferedBody,
     watch: &Arc<ConnWatch>,
     permit: Option<Permit>,
+    long_non_gpu: bool,
 ) -> Response<GwBody> {
     let role = permit.as_ref().map(Permit::role);
     let path = uri.path().to_string();
@@ -500,7 +724,7 @@ async fn proxy_buffered(
         Ok(upstream) => upstream,
         Err(_) => {
             shared.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            return json_error(StatusCode::BAD_REQUEST, "bad request", true);
+            return error_for_path(&path, StatusCode::BAD_REQUEST, "bad request", true);
         }
     };
 
@@ -514,19 +738,22 @@ async fn proxy_buffered(
         Err(err) => {
             shared.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
             warn!(%peer, error = %err, "upstream connect failed");
-            return json_error(StatusCode::BAD_GATEWAY, "upstream unavailable", false);
+            return error_for_path(&path, StatusCode::BAD_GATEWAY, "upstream unavailable", false);
         }
     };
+    // Declared after `permit` (a parameter), so on any early return, panic, or
+    // cancellation during `handshake` or `headers_wait`, `upstream_guard` drops
+    // and shuts down the upstream socket BEFORE `permit` frees the GPU slot.
+    let mut upstream_guard = UpstreamGuard::new(killer);
 
     let io = TokioIo::new(stream);
-    let handshake = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io).await;
+    let handshake = hyper::client::conn::http1::handshake::<_, BufferedBody>(io).await;
     let (mut sender, connection) = match handshake {
         Ok(pair) => pair,
         Err(err) => {
             shared.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
             warn!(%peer, error = %err, "upstream handshake failed");
-            let _ = killer.shutdown(std::net::Shutdown::Both);
-            return json_error(StatusCode::BAD_GATEWAY, "upstream unavailable", false);
+            return error_for_path(&path, StatusCode::BAD_GATEWAY, "upstream unavailable", false);
         }
     };
     let connection_task = tokio::spawn(async move {
@@ -534,6 +761,7 @@ async fn proxy_buffered(
             debug!(error = %err, "upstream connection ended");
         }
     });
+    upstream_guard.set_connection(connection_task);
 
     let headers_timeout = match permit {
         Some(_) => shared.config.upstream_headers_timeout,
@@ -542,14 +770,33 @@ async fn proxy_buffered(
             .upstream_headers_timeout
             .min(BYPASS_HEADERS_TIMEOUT),
     };
+    let idle_timeout = if permit.is_some() || long_non_gpu {
+        shared.config.upstream_idle_timeout
+    } else {
+        shared
+            .config
+            .upstream_idle_timeout
+            .min(BYPASS_BODY_TIMEOUT)
+    };
+    let total_timeout = if permit.is_some() || long_non_gpu {
+        shared.config.upstream_total_timeout
+    } else {
+        shared
+            .config
+            .upstream_total_timeout
+            .min(BYPASS_BODY_TIMEOUT)
+    };
+
+    // Start wall-time accounting when the upstream request is sent so
+    // `duration_ms` and `total_deadline` cover both prefill and decode.
+    let started = Instant::now();
+    let total_deadline = started + total_timeout;
     let headers_wait = tokio::time::timeout(headers_timeout, sender.send_request(upstream));
     let response = tokio::select! {
         biased;
         _ = watch.until_closed() => {
-            let _ = killer.shutdown(std::net::Shutdown::Both);
-            connection_task.abort();
             debug!(%peer, "client closed while waiting for upstream headers");
-            return json_error(StatusCode::BAD_REQUEST, "client closed", true);
+            return error_for_path(&path, StatusCode::BAD_REQUEST, "client closed", true);
         }
         response = headers_wait => response,
     };
@@ -558,53 +805,59 @@ async fn proxy_buffered(
         Ok(Err(err)) => {
             shared.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
             warn!(%peer, error = %err, "upstream request failed");
-            let _ = killer.shutdown(std::net::Shutdown::Both);
-            connection_task.abort();
-            return json_error(StatusCode::BAD_GATEWAY, "upstream unavailable", false);
+            return error_for_path(&path, StatusCode::BAD_GATEWAY, "upstream unavailable", false);
         }
         Err(_) => {
             shared.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
             warn!(%peer, "upstream headers timed out");
-            let _ = killer.shutdown(std::net::Shutdown::Both);
-            connection_task.abort();
-            return json_error(StatusCode::GATEWAY_TIMEOUT, "upstream timeout", true);
+            return error_for_path(&path, StatusCode::GATEWAY_TIMEOUT, "upstream timeout", true);
         }
     };
 
     let status = response.status().as_u16();
     let (mut parts, incoming) = response.into_parts();
     strip_response_headers(&mut parts.headers);
-    let progress = Progress::new();
-    let watchdog = tokio::spawn(response_watchdog(
-        Arc::clone(watch),
-        Arc::clone(&progress),
-        shared.config.client_stall,
-        shared.config.upstream_total_timeout,
-        peer,
-        role,
-        path.clone(),
-    ));
+    let clean = incoming.is_end_stream();
+    let progress = Progress::with_started(started);
+    let need_watchdog = !clean && (permit.is_some() || long_non_gpu);
+    let watchdog = need_watchdog.then(|| {
+        tokio::spawn(response_watchdog(
+            Arc::clone(shared),
+            Arc::clone(watch),
+            Arc::clone(&progress),
+            shared.config.client_stall,
+            total_timeout,
+            peer,
+            role,
+            path.clone(),
+        ))
+    });
+    let now = Instant::now();
+    let first_wake = (now + idle_timeout).min(total_deadline);
     let body = DeadlineBody {
         inner: incoming,
         guard: StreamGuard {
-            watchdog: Some(watchdog),
-            connection: Some(connection_task),
-            killer: Some(killer),
+            watchdog,
+            upstream: upstream_guard,
             permit,
             bypass: None,
+            watch: Arc::clone(watch),
             peer,
             role,
             path,
             status,
-            started: Instant::now(),
-            clean: false,
+            started,
+            clean,
             stop: None,
             logged: false,
         },
         watch: Arc::clone(watch),
-        idle: shared.config.upstream_idle_timeout,
-        idle_sleep: Box::pin(tokio::time::sleep(shared.config.upstream_idle_timeout)),
-        total_deadline: Instant::now() + shared.config.upstream_total_timeout,
+        idle: idle_timeout,
+        last_frame: now,
+        idle_sleep: Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+            first_wake,
+        ))),
+        total_deadline,
         progress,
     };
     let mut response = Response::new(GwBody {
@@ -622,13 +875,18 @@ fn build_upstream_request(
     method: Method,
     uri: &Uri,
     mut headers: http::HeaderMap,
-    body: Bytes,
-) -> Result<Request<Full<Bytes>>, ()> {
+    body: BufferedBody,
+) -> Result<Request<BufferedBody>, ()> {
     strip_request_headers(&mut headers);
     headers.insert(HOST, shared.config.upstream_authority.clone());
     headers.insert("x-forwarded-for", peer_forwarded_for(peer));
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
-    set_content_length(&mut headers, body.len());
+    if body.len() > 0 || matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+        set_content_length(&mut headers, body.len());
+    } else {
+        headers.remove(TRANSFER_ENCODING);
+        headers.remove(CONTENT_LENGTH);
+    }
     let path = uri
         .path_and_query()
         .map(|path| path.as_str())
@@ -636,7 +894,7 @@ fn build_upstream_request(
     let mut request = Request::builder()
         .method(method)
         .uri(path)
-        .body(Full::new(body))
+        .body(body)
         .map_err(|_| ())?;
     *request.headers_mut() = headers;
     Ok(request)
@@ -651,14 +909,84 @@ async fn dial_upstream(
         .map_err(|_| format!("timed out connecting to {addr}"))?
         .map_err(|err| format!("connect {addr}: {err}"))?;
     stream.set_nodelay(true).map_err(|err| err.to_string())?;
-    let std_stream = stream.into_std().map_err(|err| err.to_string())?;
-    std_stream
-        .set_nonblocking(true)
-        .map_err(|err| err.to_string())?;
-    net::set_keepalive(std_stream.as_raw_fd()).map_err(|err| err.to_string())?;
-    let killer = std_stream.try_clone().map_err(|err| err.to_string())?;
-    let stream = TcpStream::from_std(std_stream).map_err(|err| err.to_string())?;
+    if !addr.ip().is_loopback() {
+        net::set_keepalive(stream.as_raw_fd()).map_err(|err| err.to_string())?;
+    }
+    let killer = net::dup_stream(&stream).map_err(|err| err.to_string())?;
     Ok((stream, killer))
+}
+
+/// Chunk-list request body with exact byte length. Avoids a multi-MB contiguous
+/// copy (`to_bytes()`) on the owner forwarding path while still allowing guests
+/// and control endpoints to coalesce when inspecting JSON.
+struct BufferedBody {
+    chunks: VecDeque<Bytes>,
+    remaining: usize,
+}
+
+impl BufferedBody {
+    fn from_chunks(chunks: VecDeque<Bytes>, len: usize) -> Self {
+        Self {
+            chunks,
+            remaining: len,
+        }
+    }
+
+    fn from_bytes(bytes: Bytes) -> Self {
+        let len = bytes.len();
+        let mut chunks = VecDeque::new();
+        if !bytes.is_empty() {
+            chunks.push_back(bytes);
+        }
+        Self {
+            chunks,
+            remaining: len,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.remaining
+    }
+
+    fn into_bytes(mut self) -> Bytes {
+        if self.chunks.is_empty() {
+            Bytes::new()
+        } else if self.chunks.len() == 1 {
+            self.chunks.pop_front().unwrap_or_default()
+        } else {
+            let mut out = BytesMut::with_capacity(self.remaining);
+            while let Some(chunk) = self.chunks.pop_front() {
+                out.extend_from_slice(&chunk);
+            }
+            out.freeze()
+        }
+    }
+}
+
+impl Body for BufferedBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, std::convert::Infallible>>> {
+        match self.chunks.pop_front() {
+            Some(chunk) => {
+                self.remaining = self.remaining.saturating_sub(chunk.len());
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.remaining as u64)
+    }
 }
 
 #[derive(Debug)]
@@ -669,55 +997,86 @@ enum BodyRead {
     Bad,
 }
 
-fn body_error(err: BodyRead) -> Response<GwBody> {
+fn body_error(path: &str, err: BodyRead) -> Response<GwBody> {
     match err {
-        BodyRead::TooLarge => json_error(
+        BodyRead::TooLarge => error_for_path(
+            path,
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body exceeds gateway limit",
             true,
         ),
-        BodyRead::Timeout => {
-            json_error(StatusCode::REQUEST_TIMEOUT, "request body timed out", true)
-        }
+        BodyRead::Timeout => error_for_path(
+            path,
+            StatusCode::REQUEST_TIMEOUT,
+            "request body timed out",
+            true,
+        ),
         BodyRead::Closed | BodyRead::Bad => {
-            json_error(StatusCode::BAD_REQUEST, "bad request body", true)
+            error_for_path(path, StatusCode::BAD_REQUEST, "bad request body", true)
         }
     }
 }
 
-async fn read_body(body: Incoming, limit: usize, watch: &ConnWatch) -> Result<Bytes, BodyRead> {
-    let collect = Limited::new(body, limit).collect();
+async fn read_body_chunks(
+    mut body: Incoming,
+    limit: usize,
+    timeout: Duration,
+    watch: &ConnWatch,
+) -> Result<BufferedBody, BodyRead> {
+    let read_all = async {
+        let mut chunks = VecDeque::new();
+        let mut total: usize = 0;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|err| classify_body_error(&err))?;
+            if let Ok(data) = frame.into_data() {
+                if data.is_empty() {
+                    continue;
+                }
+                total = total
+                    .checked_add(data.len())
+                    .filter(|&n| n <= limit)
+                    .ok_or(BodyRead::TooLarge)?;
+                chunks.push_back(data);
+            }
+        }
+        Ok(BufferedBody::from_chunks(chunks, total))
+    };
     let result = tokio::select! {
         biased;
         _ = watch.until_closed() => return Err(BodyRead::Closed),
-        result = tokio::time::timeout(BODY_READ_TIMEOUT, collect) => result,
+        result = tokio::time::timeout(timeout, read_all) => result,
     };
     match result {
         Err(_) => Err(BodyRead::Timeout),
-        Ok(Err(err)) => map_body_error(&err),
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(res) => res,
     }
 }
 
-fn map_body_error(err: &impl std::fmt::Display) -> Result<Bytes, BodyRead> {
+fn classify_body_error(err: &impl std::fmt::Display) -> BodyRead {
     let text = err.to_string().to_ascii_lowercase();
     if text.contains("length limit") || text.contains("too large") {
-        Err(BodyRead::TooLarge)
+        BodyRead::TooLarge
     } else if text.contains("incomplete") || text.contains("closed") || text.contains("reset") {
-        Err(BodyRead::Closed)
+        BodyRead::Closed
     } else {
-        Err(BodyRead::Bad)
+        BodyRead::Bad
     }
 }
 
-fn reject_declared_length(headers: &http::HeaderMap, limit: usize) -> Option<Response<GwBody>> {
+fn reject_declared_length(
+    path: &str,
+    headers: &http::HeaderMap,
+    limit: usize,
+) -> Option<Response<GwBody>> {
     match content_length(headers) {
-        Err(()) => Some(json_error(
+        Err(()) => Some(error_for_path(
+            path,
             StatusCode::BAD_REQUEST,
             "bad content-length",
             true,
         )),
-        Ok(Some(length)) if length > limit as u64 => Some(json_error(
+        Ok(Some(length)) if length > limit as u64 => Some(error_for_path(
+            path,
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body exceeds gateway limit",
             true,
@@ -726,29 +1085,24 @@ fn reject_declared_length(headers: &http::HeaderMap, limit: usize) -> Option<Res
     }
 }
 
-/// The control endpoints answer only requests addressed to a loopback name, so a
-/// web page that rebinds its own hostname to 127.0.0.1 cannot read them.
+/// The control endpoints answer only requests addressed to a single valid
+/// loopback `Host`, so a web page that rebinds its own hostname to 127.0.0.1
+/// cannot read them.
 fn host_is_local(headers: &HeaderMap) -> bool {
-    let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
+    let mut hosts = headers.get_all(HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
         return false;
     };
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((inside, _)) => inside,
-            None => return false,
-        }
-    } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    let Some(name) = host.to_str().ok().and_then(authority_name) else {
+        return false;
     };
-    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(peer_is_local)
+    name == "localhost" || name.parse::<IpAddr>().is_ok_and(peer_is_local)
 }
 
-/// Refuse what looks like a web page acting as the owner: an `Origin` that is
-/// not this machine, or a `Host` that does not name it (a page whose DNS name
-/// was rebound to this machine still sends its own name). Programs send no
-/// `Origin` and a `Host` naming this machine. The backend refuses foreign
-/// origins on its /v1 POSTs too, but only after this gateway gave the request a
-/// slot, and on no other path.
+/// Refuse what looks like a web page calling the gateway from a foreign
+/// `Origin`, or a request whose `Host` does not name this machine (a page whose
+/// DNS name was rebound to this machine still sends its own name). CLI and API
+/// programs send no browser `Origin` and a `Host` naming this machine.
 fn refuse_web_page(
     request: &Request<Incoming>,
     peer: IpAddr,
@@ -757,6 +1111,10 @@ fn refuse_web_page(
     let names_us = |name: &str| {
         shared.identity.names_this_machine(name)
             || shared.host_names.iter().any(|ours| ours == name)
+            || name
+                .parse::<IpAddr>()
+                .ok()
+                .is_some_and(|ip| shared.listen_ips.contains(&crate::identity::normalize(ip)))
     };
     let headers = request.headers();
     let mut hosts = headers.get_all(HOST).iter();
@@ -784,10 +1142,11 @@ fn refuse_web_page(
         .refused_web_page
         .fetch_add(1, Ordering::Relaxed);
     let check = if host_ok { "origin" } else { "host" };
-    if let Some(suppressed) = shared.stats.log_ok() {
+    if let Some(suppressed) = shared.stats.log_ok(peer) {
         warn!(suppressed, %peer, path = %log_path(request.uri().path()), check, "refused: request from a web page or a foreign Host");
     }
-    Some(json_error(
+    Some(error_for_path(
+        request.uri().path(),
         StatusCode::FORBIDDEN,
         "requests from web pages or through other host names are refused",
         true,
@@ -814,9 +1173,39 @@ fn log_path(path: &str) -> &str {
     &path[..end]
 }
 
-/// Read or switch the scheduling mode. A web page must not be able to switch
-/// it: browsers send `Origin` on every POST, and the JSON content type also
-/// needs a CORS preflight that this endpoint never answers.
+fn check_control_post(
+    headers: &HeaderMap,
+    peer: IpAddr,
+    shared: &Shared,
+    action: &str,
+    hint: &str,
+) -> Option<Response<GwBody>> {
+    let token_ok = shared.control_token.as_deref().is_some_and(|expected| {
+        headers
+            .get(crate::control::HEADER)
+            .is_some_and(|given| crate::control::matches(expected, given.as_bytes()))
+    });
+    if !token_ok {
+        warn!(%peer, action, "refused a control update without the control token");
+        return Some(json_error(StatusCode::FORBIDDEN, hint, true));
+    }
+    let is_json = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Some(json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content-type must be application/json",
+            true,
+        ));
+    }
+    reject_declared_length("", headers, MODE_BODY_LIMIT)
+}
+
+/// Read or switch the scheduling mode. Browser requests are refused via `Origin`
+/// and `Host` checks, and POST also requires `X-Gateway-Token` and JSON.
 async fn mode_request(
     request: Request<Incoming>,
     peer: IpAddr,
@@ -830,42 +1219,25 @@ async fn mode_request(
     if method != Method::POST {
         return json_error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST", true);
     }
-    if request.headers().contains_key(ORIGIN) {
-        return json_error(StatusCode::FORBIDDEN, "browser requests are refused", true);
-    }
-    let token_ok = shared.control_token.as_deref().is_some_and(|expected| {
-        request
-            .headers()
-            .get(crate::control::HEADER)
-            .is_some_and(|given| crate::control::matches(expected, given.as_bytes()))
-    });
-    if !token_ok {
-        warn!(%peer, "refused a mode switch without the control token");
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "switching the mode needs the control token (scripts/gateway-mode sends it)",
-            true,
-        );
-    }
-    let is_json = request
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
-        return json_error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "content-type must be application/json",
-            true,
-        );
-    }
-    if let Some(response) = reject_declared_length(request.headers(), MODE_BODY_LIMIT) {
+    if let Some(response) = check_control_post(
+        request.headers(),
+        peer,
+        shared,
+        "mode",
+        "switching the mode needs the control token (scripts/gateway-mode sends it)",
+    ) {
         return response;
     }
-    let body = match read_body(request.into_body(), MODE_BODY_LIMIT, watch).await {
-        Ok(body) => body,
-        Err(err) => return body_error(err),
+    let body = match read_body_chunks(
+        request.into_body(),
+        MODE_BODY_LIMIT,
+        BODY_READ_TIMEOUT.min(BYPASS_BODY_TIMEOUT),
+        watch,
+    )
+    .await
+    {
+        Ok(body) => body.into_bytes(),
+        Err(err) => return body_error("", err),
     };
     let wanted = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
@@ -894,8 +1266,8 @@ async fn mode_request(
 
 fn mode_response(shared: &Shared, previous: Option<Mode>) -> Response<GwBody> {
     let mut body = serde_json::json!({
-        "mode": shared.scheduler.snapshot().mode.as_str(),
-        "parallelism": shared.config.parallelism,
+        "mode": shared.scheduler.mode().as_str(),
+        "parallelism": shared.scheduler.parallelism(),
         "lend_after_secs": shared.config.lend_after.as_secs(),
     });
     if let Some(previous) = previous {
@@ -904,10 +1276,84 @@ fn mode_response(shared: &Shared, previous: Option<Mode>) -> Response<GwBody> {
     json_body(StatusCode::OK, body, false)
 }
 
+/// Read or update the live scheduler parallelism (`N >= 1`) without restarting.
+async fn parallelism_request(
+    request: Request<Incoming>,
+    peer: IpAddr,
+    shared: &Shared,
+    watch: &ConnWatch,
+) -> Response<GwBody> {
+    let method = request.method().clone();
+    if method == Method::GET {
+        return parallelism_response(shared, None);
+    }
+    if method != Method::POST {
+        return json_error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST", true);
+    }
+    if let Some(response) = check_control_post(
+        request.headers(),
+        peer,
+        shared,
+        "parallelism",
+        "updating parallelism needs the control token (scripts/gateway-parallelism sends it)",
+    ) {
+        return response;
+    }
+    let body = match read_body_chunks(
+        request.into_body(),
+        MODE_BODY_LIMIT,
+        BODY_READ_TIMEOUT.min(BYPASS_BODY_TIMEOUT),
+        watch,
+    )
+    .await
+    {
+        Ok(body) => body.into_bytes(),
+        Err(err) => return body_error("", err),
+    };
+    let wanted = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| value.get("parallelism")?.as_u64())
+        .filter(|&n| n >= 1)
+        .and_then(|n| usize::try_from(n).ok());
+    let Some(parallelism) = wanted else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            r#"expected {"parallelism": <integer >= 1>}"#,
+            true,
+        );
+    };
+    let previous = shared.scheduler.set_parallelism(parallelism);
+    if previous != parallelism {
+        info!(
+            %peer,
+            from = previous,
+            to = parallelism,
+            mode = shared.scheduler.mode().as_str(),
+            "parallelism changed"
+        );
+    }
+    parallelism_response(shared, Some(previous))
+}
+
+fn parallelism_response(shared: &Shared, previous: Option<usize>) -> Response<GwBody> {
+    let mut body = serde_json::json!({
+        "parallelism": shared.scheduler.parallelism(),
+        "mode": shared.scheduler.mode().as_str(),
+    });
+    if let Some(previous) = previous {
+        body["previous"] = previous.into();
+    }
+    json_body(StatusCode::OK, body, false)
+}
+
 fn status_response(shared: &Shared) -> Response<GwBody> {
     let snapshot = shared.scheduler.snapshot();
     let body = serde_json::json!({
         "mode": snapshot.mode.as_str(),
+        "parallelism": snapshot.parallelism,
+        "owner_queue_limit": snapshot.owner_queue_limit,
+        "guest_queue_limit": snapshot.guest_queue_limit,
+        "min_owner_reserve": shared.scheduler.min_owner_reserve(),
         "inflight_owner": snapshot.inflight_owner,
         "inflight_guest": snapshot.inflight_guest,
         "owner_waiting": snapshot.owner_waiting,
@@ -926,6 +1372,7 @@ fn status_response(shared: &Shared) -> Response<GwBody> {
         "refused_guest_route": shared.stats.refused_guest_route.load(Ordering::Relaxed),
         "refused_web_page": shared.stats.refused_web_page.load(Ordering::Relaxed),
         "guest_output_capped": shared.stats.guest_output_capped.load(Ordering::Relaxed),
+        "client_stalls": shared.stats.client_stalls.load(Ordering::Relaxed),
         "guest_max_output_tokens": shared.config.guest_max_output_tokens,
         "bypass_busy": shared.stats.bypass_busy.load(Ordering::Relaxed),
         "remote_diagnostics_reads": shared
@@ -943,18 +1390,38 @@ fn status_response(shared: &Shared) -> Response<GwBody> {
     json_body(StatusCode::OK, body, false)
 }
 
-fn json_error(status: StatusCode, message: &str, close: bool) -> Response<GwBody> {
-    let mut response = json_body(
-        status,
-        serde_json::json!({"error": {"message": message, "type": "gateway_error"}}),
-        close,
-    );
+fn is_anthropic_route(path: &str) -> bool {
+    path == "/v1/messages" || path.starts_with("/v1/messages/")
+}
+
+fn error_for_path(path: &str, status: StatusCode, message: &str, close: bool) -> Response<GwBody> {
+    let payload = if is_anthropic_route(path) {
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "gateway_error",
+                "message": message,
+            }
+        })
+    } else {
+        serde_json::json!({
+            "error": {
+                "message": message,
+                "type": "gateway_error",
+            }
+        })
+    };
+    let mut response = json_body(status, payload, close);
     if status == StatusCode::TOO_MANY_REQUESTS {
         response
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECS));
     }
     response
+}
+
+fn json_error(status: StatusCode, message: &str, close: bool) -> Response<GwBody> {
+    error_for_path("", status, message, close)
 }
 
 fn json_body(status: StatusCode, body: serde_json::Value, close: bool) -> Response<GwBody> {
@@ -1017,6 +1484,7 @@ pin_project! {
         guard: StreamGuard,
         watch: Arc<ConnWatch>,
         idle: Duration,
+        last_frame: Instant,
         idle_sleep: Pin<Box<tokio::time::Sleep>>,
         total_deadline: Instant,
         progress: Arc<Progress>,
@@ -1037,9 +1505,9 @@ struct Progress {
 impl Progress {
     const NONE: u64 = u64::MAX;
 
-    fn new() -> Arc<Self> {
+    fn with_started(started: Instant) -> Arc<Self> {
         Arc::new(Self {
-            started: Instant::now(),
+            started,
             handed_at_ms: AtomicU64::new(Self::NONE),
         })
     }
@@ -1052,8 +1520,11 @@ impl Progress {
         self.handed_at_ms.store(Self::NONE, Ordering::Relaxed);
     }
 
-    fn handed(&self) {
-        self.handed_at_ms.store(self.now_ms(), Ordering::Relaxed);
+    fn handed_at(&self, now: Instant) {
+        self.handed_at_ms.store(
+            now.saturating_duration_since(self.started).as_millis() as u64,
+            Ordering::Relaxed,
+        );
     }
 
     /// How long the current frame has been waiting on the client, if any.
@@ -1067,7 +1538,9 @@ impl Progress {
 /// body: when the client stops reading, hyper stops polling, so the checks in
 /// `DeadlineBody::poll_frame` never run. Cutting the client socket makes the
 /// blocked write fail, hyper drops the body, and the slot is released.
+#[allow(clippy::too_many_arguments)]
 async fn response_watchdog(
+    shared: Arc<Shared>,
     watch: Arc<ConnWatch>,
     progress: Arc<Progress>,
     stall: Duration,
@@ -1077,22 +1550,28 @@ async fn response_watchdog(
     path: String,
 ) {
     let tick = Duration::from_millis(500).min(stall);
-    let mut acked = watch.bytes_acked();
-    let mut acked_changed = Instant::now();
+    let mut tracked_acked: Option<(Option<u64>, Instant)> = None;
     loop {
         tokio::time::sleep(tick).await;
         let role = role.map(Role::as_str).unwrap_or("bypass");
-        let now_acked = watch.bytes_acked();
-        if now_acked != acked {
-            acked = now_acked;
-            acked_changed = Instant::now();
-        }
         if let Some(stalled) = progress.stalled_for() {
-            if stalled >= stall && acked_changed.elapsed() >= stall {
+            let now_acked = watch.bytes_acked();
+            let now = Instant::now();
+            let acked_changed = match tracked_acked {
+                Some((prev_acked, since)) if prev_acked == now_acked => since,
+                _ => {
+                    tracked_acked = Some((now_acked, now));
+                    now
+                }
+            };
+            if stalled >= stall && now.saturating_duration_since(acked_changed) >= stall {
+                shared.stats.client_stalls.fetch_add(1, Ordering::Relaxed);
                 warn!(%peer, role, path = %log_path(&path), stalled_secs = stalled.as_secs(), "client stopped reading the response; connection cut, slot released");
                 watch.cut();
                 return;
             }
+        } else {
+            tracked_acked = None;
         }
         if progress.started.elapsed() >= total + Duration::from_secs(1) {
             warn!(%peer, role, path = %log_path(&path), "response passed the total time limit while the client was not reading; connection cut");
@@ -1104,10 +1583,10 @@ async fn response_watchdog(
 
 struct StreamGuard {
     watchdog: Option<tokio::task::JoinHandle<()>>,
-    connection: Option<tokio::task::JoinHandle<()>>,
-    killer: Option<std::net::TcpStream>,
+    upstream: UpstreamGuard,
     permit: Option<Permit>,
     bypass: Option<OwnedSemaphorePermit>,
+    watch: Arc<ConnWatch>,
     peer: IpAddr,
     role: Option<Role>,
     path: String,
@@ -1130,35 +1609,36 @@ impl Drop for StreamGuard {
         if let Some(watchdog) = self.watchdog.take() {
             watchdog.abort();
         }
+        // If `watch` closed (e.g. `response_watchdog` cut a stalled client on
+        // the final frame), do not treat completion as clean.
+        let clean = self.clean && !self.watch.is_closed();
         if !self.logged {
             self.logged = true;
             let duration_ms = self.started.elapsed().as_millis() as u64;
             let role = self.role.map(Role::as_str).unwrap_or("bypass");
             let peer = self.peer;
             let status = self.status;
-            let clean = self.clean;
             let stop = self.stop;
             let scheduled = self.permit.is_some();
-            let path = self.path.clone();
+            let path = log_path(&self.path);
             if scheduled {
                 if matches!(stop, Some(Stop::Idle | Stop::Total)) {
-                    warn!(%peer, role, path = %log_path(&path), status, duration_ms, "upstream stream timed out");
+                    warn!(%peer, role, path = %path, status, duration_ms, "upstream stream timed out");
                 } else if clean {
-                    info!(%peer, role, path = %log_path(&path), status, duration_ms, "finished");
+                    info!(%peer, role, path = %path, status, duration_ms, "finished");
                 } else {
-                    debug!(%peer, role, path = %log_path(&path), status, duration_ms, "finished");
+                    debug!(%peer, role, path = %path, status, duration_ms, "finished");
                 }
+            } else if matches!(stop, Some(Stop::Idle | Stop::Total)) {
+                warn!(%peer, role, path = %path, status, duration_ms, "upstream stream timed out");
             }
         }
-        if !self.clean {
-            if let Some(killer) = self.killer.take() {
-                let _ = killer.shutdown(std::net::Shutdown::Both);
-            }
-            if let Some(connection) = self.connection.take() {
-                connection.abort();
-            }
+        if clean {
+            self.upstream.disarm();
+        } else {
+            self.upstream.abort_now();
         }
-        // Release the GPU slot only after the upstream socket is shut down.
+        // Release the GPU/bypass slot only after the upstream socket is shut down.
         self.permit.take();
         self.bypass.take();
     }
@@ -1207,14 +1687,14 @@ impl Body for GwBody {
     fn is_end_stream(&self) -> bool {
         match &self.kind {
             GwKind::Full { inner } => inner.is_end_stream(),
-            GwKind::Stream { inner } => inner.inner.is_end_stream(),
+            GwKind::Stream { inner } => inner.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
         match &self.kind {
             GwKind::Full { inner } => inner.size_hint(),
-            GwKind::Stream { inner } => inner.inner.size_hint(),
+            GwKind::Stream { inner } => inner.size_hint(),
         }
     }
 }
@@ -1227,35 +1707,76 @@ impl Body for DeadlineBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
-        let this = self.project();
+        let mut this = self.project();
         this.progress.polled();
-        if this.watch.poll_closed(cx).is_ready() {
+        if this.watch.is_closed() {
+            this.guard.clean = false;
             this.guard.stop = Some(Stop::Client);
             return Poll::Ready(Some(Err(BodyError::Client)));
         }
-        if Instant::now() >= *this.total_deadline {
+        let now = Instant::now();
+        if now >= *this.total_deadline {
+            this.guard.clean = false;
             this.guard.stop = Some(Stop::Total);
             return Poll::Ready(Some(Err(BodyError::Total)));
         }
-        let idle_fired = this.idle_sleep.as_mut().poll(cx).is_ready();
-        match this.inner.poll_frame(cx) {
+        match this.inner.as_mut().poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                this.idle_sleep.set(tokio::time::sleep(*this.idle));
-                let _ = this.idle_sleep.as_mut().poll(cx);
-                this.progress.handed();
+                *this.last_frame = now;
+                this.progress.handed_at(now);
+                if this.inner.is_end_stream() {
+                    this.guard.clean = true;
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
                 this.guard.clean = true;
                 Poll::Ready(None)
             }
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(BodyError::Hyper(err)))),
-            Poll::Pending if idle_fired => {
-                this.guard.stop = Some(Stop::Idle);
-                Poll::Ready(Some(Err(BodyError::Idle)))
+            Poll::Ready(Some(Err(err))) => {
+                this.guard.clean = false;
+                Poll::Ready(Some(Err(BodyError::Hyper(err))))
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if this.watch.poll_closed(cx).is_ready() {
+                    this.guard.clean = false;
+                    this.guard.stop = Some(Stop::Client);
+                    return Poll::Ready(Some(Err(BodyError::Client)));
+                }
+                let idle_deadline = *this.last_frame + *this.idle;
+                if now >= idle_deadline {
+                    this.guard.clean = false;
+                    this.guard.stop = Some(Stop::Idle);
+                    return Poll::Ready(Some(Err(BodyError::Idle)));
+                }
+                if this.idle_sleep.as_mut().poll(cx).is_ready() {
+                    let wake_at = idle_deadline.min(*this.total_deadline);
+                    this.idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::from_std(wake_at));
+                    if this.idle_sleep.as_mut().poll(cx).is_ready() {
+                        let now = Instant::now();
+                        if now >= *this.total_deadline {
+                            this.guard.clean = false;
+                            this.guard.stop = Some(Stop::Total);
+                            return Poll::Ready(Some(Err(BodyError::Total)));
+                        }
+                        this.guard.clean = false;
+                        this.guard.stop = Some(Stop::Idle);
+                        return Poll::Ready(Some(Err(BodyError::Idle)));
+                    }
+                }
+                Poll::Pending
+            }
         }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -1289,16 +1810,36 @@ mod tests {
     fn refusal_lines_are_rate_limited() {
         let mut stats = Stats::new();
         stats.started = Instant::now() - Duration::from_secs(20);
+        let peer_a: IpAddr = "100.98.0.2".parse().unwrap();
+        let peer_b: IpAddr = "100.98.0.3".parse().unwrap();
         for _ in 0..LOG_BURST {
-            assert_eq!(stats.log_ok(), Some(0));
+            assert_eq!(stats.log_ok(peer_a), Some(0));
         }
         for _ in 0..5 {
-            assert_eq!(stats.log_ok(), None);
+            assert_eq!(stats.log_ok(peer_a), None);
         }
-        // A new window writes again and reports what it skipped.
-        stats.log_window_ms.store(0, Ordering::Relaxed);
-        assert_eq!(stats.log_ok(), Some(5));
-        assert_eq!(stats.log_ok(), Some(0));
+        // A noisy peer must not suppress another peer's refusal logs.
+        assert_eq!(stats.log_ok(peer_b), Some(0));
+
+        // A new window writes again and reports what it skipped for peer_a.
+        {
+            let mut limiter = stats.log_limiter.lock().unwrap();
+            limiter.peers.get_mut(&peer_a).unwrap().window_start_ms = 0;
+        }
+        assert_eq!(stats.log_ok(peer_a), Some(5));
+        assert_eq!(stats.log_ok(peer_a), Some(0));
+
+        // Distinct peer map stays bounded at LOG_PEERS_MAX.
+        for i in 0..(LOG_PEERS_MAX + 50) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                100,
+                64,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            let _ = stats.log_ok(ip);
+        }
+        assert!(stats.log_limiter.lock().unwrap().peers.len() <= LOG_PEERS_MAX);
     }
     use crate::schedule::Snapshot;
     use http_body_util::combinators::BoxBody;
@@ -1323,6 +1864,7 @@ mod tests {
             guest_queue_limit: guest_limit,
             owner_queue_limit: 8,
             parallelism,
+            min_owner_reserve: crate::schedule::default_min_owner_reserve(parallelism),
             mode: Mode::Priority,
             max_connections: 64,
             max_connections_per_peer: 32,
@@ -1713,11 +2255,26 @@ mod tests {
         assert!(host("[::1]:8081"));
         assert!(host("localhost:8081"));
         assert!(host("LOCALHOST"));
+        assert!(host("localhost."));
         assert!(host("127.0.0.1"));
         assert!(!host("rebind.example:8081"));
         assert!(!host("100.98.0.1:8081"));
         assert!(!host("[::1"));
+        assert!(!host("[::1]evil.com"));
+        assert!(!host("[::1]:abc"));
+        assert!(!host("localhost:abc"));
+        assert!(!host("localhost:"));
         assert!(!host_is_local(&HeaderMap::new()));
+
+        let mut dup = HeaderMap::new();
+        dup.append(http::header::HOST, HeaderValue::from_static("localhost"));
+        dup.append(http::header::HOST, HeaderValue::from_static("evil.example"));
+        assert!(!host_is_local(&dup));
+
+        let mut dup_same = HeaderMap::new();
+        dup_same.append(http::header::HOST, HeaderValue::from_static("localhost"));
+        dup_same.append(http::header::HOST, HeaderValue::from_static("localhost"));
+        assert!(!host_is_local(&dup_same));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1875,6 +2432,7 @@ mod tests {
         }))
         .await;
         let shared = test_shared(upstream, 0, 4, 32 * 1024, 2);
+        shared.scheduler.set_mode(Mode::Fair).unwrap();
         let proxy = spawn_proxy(shared).await;
         let first = tokio::spawn(exchange(
             proxy,
@@ -2042,6 +2600,8 @@ mod tests {
         for (method, path) in [
             ("GET", "/api/monitor"),
             ("GET", "/api/logs/stream"),
+            ("GET", "/slots"),
+            ("GET", "/metrics"),
             ("POST", "/unload"),
             ("POST", "/sleep"),
             ("POST", "/models/load"),
@@ -2078,8 +2638,10 @@ mod tests {
                 "127.0.0.1 POST /unload",
             ]
         );
-        assert_eq!(shared.stats.refused_guest_route.load(Ordering::Relaxed), 9);
-        assert_eq!(shared.stats.admitted_guest.load(Ordering::Relaxed), 5);
+        assert_eq!(shared.stats.refused_guest_route.load(Ordering::Relaxed), 11);
+        // Only the two GPU generation POSTs consume GPU scheduler slots;
+        // `/api/show`, `/models`, and `/models/*` use the dedicated non-GPU pool.
+        assert_eq!(shared.stats.admitted_guest.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2451,5 +3013,1052 @@ mod tests {
         assert!(peer_is_local("::1".parse().unwrap()));
         assert!(peer_is_local("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!peer_is_local("100.98.0.2".parse().unwrap()));
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_logs(f: impl FnOnce()) -> String {
+        let writer = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = writer.0.lock().unwrap().clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    struct AbortFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for AbortFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn setup_deadline_body(
+        raw_response: &'static [u8],
+    ) -> (
+        DeadlineBody,
+        hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        Arc<Shared>,
+        Arc<std::sync::atomic::AtomicBool>,
+        tokio::sync::oneshot::Receiver<bool>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer_eof_tx, peer_eof_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let _ = socket.write_all(raw_response).await;
+            let mut eof_buf = [0u8; 1];
+            let saw_eof = tokio::select! {
+                res = socket.read(&mut eof_buf) => matches!(res, Ok(0) | Err(_)),
+                _ = release_rx => false,
+            };
+            let _ = peer_eof_tx.send(saw_eof);
+        });
+
+        let (stream, killer) = dial_upstream(addr, Duration::from_secs(2)).await.unwrap();
+        let io = TokioIo::new(stream);
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io)
+                .await
+                .unwrap();
+        let _drive_conn = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(HOST, addr.to_string())
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let incoming = response.into_body();
+
+        let shared = test_shared(addr, 0, 4, 32 * 1024, 1);
+        let watch = ConnWatch::new();
+        let reservation = shared.scheduler.try_reserve(Role::Owner).unwrap();
+        let permit = reservation.admit(&watch).await.unwrap();
+
+        let conn_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let abort_guard = AbortFlag(Arc::clone(&conn_aborted));
+        let sentinel_conn = tokio::spawn(async move {
+            let _guard = abort_guard;
+            std::future::pending::<()>().await;
+        });
+
+        let clean = incoming.is_end_stream();
+        let now = Instant::now();
+        let mut upstream_guard = UpstreamGuard::new(killer);
+        upstream_guard.set_connection(sentinel_conn);
+        let body = DeadlineBody {
+            inner: incoming,
+            guard: StreamGuard {
+                watchdog: None,
+                upstream: upstream_guard,
+                permit: Some(permit),
+                bypass: None,
+                watch: Arc::clone(&watch),
+                peer: "127.0.0.1".parse().unwrap(),
+                role: Some(Role::Owner),
+                path: "/v1/chat/completions".to_string(),
+                status,
+                started: now,
+                clean,
+                stop: None,
+                logged: false,
+            },
+            watch,
+            idle: Duration::from_secs(5),
+            last_frame: now,
+            idle_sleep: Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+                now + Duration::from_secs(5),
+            ))),
+            total_deadline: now + Duration::from_secs(10),
+            progress: Progress::with_started(now),
+        };
+
+        (body, sender, shared, conn_aborted, peer_eof_rx, release_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fixed_length_completion_marks_guard_clean_without_aborting_upstream() {
+        let (mut body, _sender, shared, conn_aborted, peer_eof_rx, release_tx) =
+            setup_deadline_body(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+
+        assert!(!body.is_end_stream());
+        assert!(!body.guard.clean);
+
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("expected data frame")
+            .expect("expected ok frame");
+        assert_eq!(frame.into_data().unwrap().as_ref(), b"hello");
+        assert!(body.is_end_stream());
+        assert!(body.guard.clean);
+
+        // Drop without polling again, matching hyper's h1 dispatch when
+        // body.is_end_stream() turns true after the final Content-Length frame.
+        let logs = capture_logs(|| drop(body));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            logs.contains("INFO") && logs.contains("finished"),
+            "expected INFO finished log, got: {logs}"
+        );
+        assert!(
+            !conn_aborted.load(Ordering::SeqCst),
+            "clean completion must not abort upstream connection task"
+        );
+        assert_eq!(shared.scheduler.snapshot().inflight_owner, 0);
+
+        let _ = release_tx.send(());
+        let saw_eof_before_release = peer_eof_rx.await.unwrap();
+        assert!(
+            !saw_eof_before_release,
+            "clean completion must not tear down upstream socket via killer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_fixed_length_response_marks_guard_clean_without_polling() {
+        let (body, _sender, shared, conn_aborted, peer_eof_rx, release_tx) =
+            setup_deadline_body(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+
+        assert!(body.is_end_stream());
+        assert!(body.guard.clean);
+
+        // Drop without ever polling poll_frame, matching hyper's h1 dispatch for
+        // zero-length bodies.
+        let logs = capture_logs(|| drop(body));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            logs.contains("INFO") && logs.contains("finished"),
+            "expected INFO finished log, got: {logs}"
+        );
+        assert!(
+            !conn_aborted.load(Ordering::SeqCst),
+            "empty clean response must not abort upstream connection task"
+        );
+        assert_eq!(shared.scheduler.snapshot().inflight_owner, 0);
+
+        let _ = release_tx.send(());
+        let saw_eof_before_release = peer_eof_rx.await.unwrap();
+        assert!(
+            !saw_eof_before_release,
+            "empty clean response must not tear down upstream socket via killer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fixed_length_mid_stream_drop_aborts_upstream_and_releases_permit() {
+        let (mut body, _sender, shared, conn_aborted, peer_eof_rx, _release_tx) =
+            setup_deadline_body(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello").await;
+
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("expected partial data frame")
+            .expect("expected ok frame");
+        assert_eq!(frame.into_data().unwrap().as_ref(), b"hello");
+        assert!(!body.is_end_stream());
+        assert!(!body.guard.clean);
+
+        let logs = capture_logs(|| drop(body));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !conn_aborted.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("mid-stream drop must abort upstream connection task");
+
+        assert!(
+            logs.contains("DEBUG") && logs.contains("finished") && !logs.contains("INFO"),
+            "expected DEBUG finished log (not INFO), got: {logs}"
+        );
+        assert_eq!(shared.scheduler.snapshot().inflight_owner, 0);
+
+        let saw_eof = tokio::time::timeout(Duration::from_secs(2), peer_eof_rx)
+            .await
+            .expect("upstream should observe socket shutdown")
+            .unwrap();
+        assert!(
+            saw_eof,
+            "mid-stream drop must shut down upstream socket via killer"
+        );
+    }
+
+    fn json_of(response: &str) -> serde_json::Value {
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .expect("http response has header/body separator");
+        serde_json::from_str(body).unwrap_or_else(|err| panic!("invalid json ({err}): {body}"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallelism_endpoint_updates_live_and_status_exposes_new_fields() {
+        let upstream = bind_mock(Arc::new(|_request: Request<Incoming>| async move {
+            full_response(StatusCode::OK, b"ok")
+        }))
+        .await;
+        let mut cfg = test_config(upstream, 0, 4, 32 * 1024, 4);
+        cfg.min_owner_reserve = 2;
+        cfg.mode = Mode::Fair;
+        let shared = Arc::new(Shared::with_identity(cfg, Identity::from_fn(test_role)));
+        shared.scheduler.spawn_pump();
+        let proxy = spawn_proxy(Arc::clone(&shared)).await;
+
+        // Status exposes parallelism, queue limits, min_owner_reserve, and client_stalls.
+        let status = exchange(
+            proxy,
+            None,
+            "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_of(&status), 200, "{status}");
+        let status_json = json_of(&status);
+        assert_eq!(status_json["parallelism"], 4);
+        assert_eq!(status_json["owner_queue_limit"], 8);
+        assert_eq!(status_json["guest_queue_limit"], 4);
+        assert_eq!(status_json["min_owner_reserve"], 2);
+        assert_eq!(status_json["client_stalls"], 0);
+        assert_eq!(status_json["mode"], "fair");
+
+        // Origin is rejected on GET /gateway/status, GET /gateway/mode, and GET/POST /gateway/parallelism.
+        for req in [
+            "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n",
+            "GET /gateway/mode HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n",
+            "GET /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n",
+            "POST /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nOrigin: http://evil.example\r\nX-Gateway-Token: test-token\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"parallelism\":2}",
+        ] {
+            let res = exchange(proxy, None, req).await;
+            assert_eq!(status_of(&res), 403, "{req} -> {res}");
+        }
+
+        // Non-local Host or duplicate Host is rejected with 404.
+        for req in [
+            "GET /gateway/parallelism HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+            "GET /gateway/parallelism HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+            "GET /gateway/parallelism HTTP/1.1\r\nHost: [::1]evil.example\r\nConnection: close\r\n\r\n",
+        ] {
+            let res = exchange(proxy, None, req).await;
+            assert_eq!(status_of(&res), 404, "{req} -> {res}");
+        }
+
+        // GET /gateway/parallelism returns current parallelism and mode.
+        let get = exchange(
+            proxy,
+            None,
+            "GET /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_of(&get), 200, "{get}");
+        let get_json = json_of(&get);
+        assert_eq!(get_json["parallelism"], 4);
+        assert_eq!(get_json["mode"], "fair");
+
+        // Auth, content-type, and validation failures on POST /gateway/parallelism.
+        let no_token = exchange(
+            proxy,
+            None,
+            "POST /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"parallelism\":8}",
+        )
+        .await;
+        assert_eq!(status_of(&no_token), 403, "{no_token}");
+
+        let plain = exchange(
+            proxy,
+            None,
+            "POST /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Gateway-Token: test-token\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"parallelism\":8}",
+        )
+        .await;
+        assert_eq!(status_of(&plain), 415, "{plain}");
+
+        for bad_body in [
+            r#"{"parallelism":0}"#,
+            r#"{"parallelism":-1}"#,
+            r#"{"parallelism":1.5}"#,
+            r#"{"parallelism":"8"}"#,
+            r#"{}"#,
+        ] {
+            let req = format!(
+                "POST /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Gateway-Token: test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+                bad_body.len()
+            );
+            let res = exchange(proxy, None, &req).await;
+            assert_eq!(status_of(&res), 400, "{bad_body} -> {res}");
+        }
+
+        // Valid live update 4 -> 8.
+        let up = exchange(
+            proxy,
+            None,
+            "POST /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Gateway-Token: test-token\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"parallelism\":8}",
+        )
+        .await;
+        assert_eq!(status_of(&up), 200, "{up}");
+        let up_json = json_of(&up);
+        assert_eq!(up_json["parallelism"], 8);
+        assert_eq!(up_json["previous"], 4);
+        assert_eq!(up_json["mode"], "fair");
+
+        // `/gateway/mode` reflects live parallelism too.
+        let mode_get = exchange(
+            proxy,
+            None,
+            "GET /gateway/mode HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(json_of(&mode_get)["parallelism"], 8);
+
+        // Shrinking to 1 falls back from fair -> priority.
+        let down = exchange(
+            proxy,
+            None,
+            "POST /gateway/parallelism HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Gateway-Token: test-token\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"parallelism\":1}",
+        )
+        .await;
+        assert_eq!(status_of(&down), 200, "{down}");
+        let down_json = json_of(&down);
+        assert_eq!(down_json["parallelism"], 1);
+        assert_eq!(down_json["previous"], 8);
+        assert_eq!(down_json["mode"], "priority");
+        assert_eq!(shared.scheduler.parallelism(), 1);
+        assert_eq!(shared.scheduler.mode(), Mode::Priority);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_gpu_routes_skip_gpu_slots_and_guests_cannot_bypass_origin_or_route_checks() {
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let hold_rx = Arc::new(tokio::sync::Mutex::new(Some(hold_rx)));
+        let upstream = bind_mock(Arc::new(move |request: Request<Incoming>| {
+            let hold_rx = Arc::clone(&hold_rx);
+            async move {
+                if request.uri().path() == "/v1/chat/completions"
+                    && *request.method() == Method::POST
+                {
+                    if let Some(rx) = hold_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    return full_response(StatusCode::OK, b"generated");
+                }
+                full_response(StatusCode::OK, b"non-gpu-ok")
+            }
+        }))
+        .await;
+        let shared = test_shared(upstream, 0, 4, 32 * 1024, 1);
+        let proxy = spawn_proxy(Arc::clone(&shared)).await;
+
+        // Hold the sole GPU slot with an owner generation.
+        let held = tokio::spawn(exchange(
+            proxy,
+            None,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ));
+        wait_for(&shared, "owner generation in flight", |s| {
+            s.inflight_owner == 1
+        })
+        .await;
+
+        // Owner UI/SSE/metadata/tokenization/OPTIONS routes bypass GPU slots.
+        for req in [
+            "GET /api/logs/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /api/state/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /api/monitor HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /web/app.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ] {
+            let res = tokio::time::timeout(Duration::from_secs(1), exchange(proxy, None, req))
+                .await
+                .unwrap_or_else(|_| panic!("owner non-GPU route waited on GPU slot: {req}"));
+            assert_eq!(status_of(&res), 200, "{req} -> {res}");
+            assert!(res.contains("non-gpu-ok"), "{res}");
+        }
+
+        // Guest allowed non-GPU routes also bypass GPU slots.
+        for req in [
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "GET /models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ] {
+            let res = tokio::time::timeout(
+                Duration::from_secs(1),
+                exchange(proxy, Some("127.0.0.2:0"), req),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("guest non-GPU route waited on GPU slot: {req}"));
+            assert_eq!(status_of(&res), 200, "{req} -> {res}");
+        }
+
+        // Guest browser cross-origin request is refused with 403 even on bypassed/inference routes.
+        for req in [
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ] {
+            let res = exchange(proxy, Some("127.0.0.2:0"), req).await;
+            assert_eq!(status_of(&res), 403, "{req} -> {res}");
+        }
+
+        // Guest cannot reach /slots or /metrics even though they are bypassed for owner.
+        for path in ["/slots", "/metrics"] {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let res = exchange(proxy, Some("127.0.0.2:0"), &req).await;
+            assert_eq!(status_of(&res), 404, "{path} -> {res}");
+        }
+
+        hold_tx.send(()).unwrap();
+        assert!(held.await.unwrap().contains("generated"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_generation_hardening_rejects_encoding_and_bad_json_and_offloads_large_bodies() {
+        let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let received_mock = Arc::clone(&received);
+        let upstream = bind_mock(Arc::new(move |request: Request<Incoming>| {
+            let received_mock = Arc::clone(&received_mock);
+            async move {
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                received_mock.lock().unwrap().push(bytes.to_vec());
+                full_response(StatusCode::OK, b"ok")
+            }
+        }))
+        .await;
+        let shared = test_shared(upstream, 0, 4, 2 * 1024 * 1024, 1);
+        let proxy = spawn_proxy(Arc::clone(&shared)).await;
+
+        // Content-Encoding on guest generation POST -> 415.
+        let gzip = exchange(
+            proxy,
+            Some("127.0.0.2:0"),
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(status_of(&gzip), 415, "{gzip}");
+
+        // Invalid JSON, BOM, and non-object JSON on guest generation POST -> 400.
+        for bad in [b"{not-json".as_slice(), b"\xEF\xBB\xBF{}", b"[1,2,3]"] {
+            let mut stream = connect_from("127.0.0.2:0".parse().unwrap(), proxy).await;
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bad.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(bad).await.unwrap();
+            let resp = read_to_close(&mut stream, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(status_of(&resp), 400, "{resp}");
+        }
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "rejected guest bodies must never reach upstream"
+        );
+
+        // Large (> 256 KiB) guest generation body triggers spawn_blocking offload and caps max_tokens.
+        let pad = "a".repeat(CAP_OFFLOAD_THRESHOLD + 4096);
+        let large_body = format!(r#"{{"messages":[{{"role":"user","content":"{pad}"}}]}}"#);
+        let mut stream = connect_from("127.0.0.2:0".parse().unwrap(), proxy).await;
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            large_body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(large_body.as_bytes()).await.unwrap();
+        let resp = read_to_close(&mut stream, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let forwarded = received.lock().unwrap().pop().unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+        assert_eq!(parsed["max_tokens"], 65_536);
+        assert_eq!(shared.stats.guest_output_capped.load(Ordering::Relaxed), 1);
+
+        // Owner large body is forwarded verbatim without capping.
+        let mut owner = TcpStream::connect(proxy).await.unwrap();
+        owner.write_all(head.as_bytes()).await.unwrap();
+        owner.write_all(large_body.as_bytes()).await.unwrap();
+        let owner_resp = read_to_close(&mut owner, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&owner_resp), 200, "{owner_resp}");
+        let owner_forwarded = received.lock().unwrap().pop().unwrap();
+        assert_eq!(owner_forwarded, large_body.as_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anthropic_routes_format_gateway_errors_with_top_level_type_error() {
+        let upstream = bind_mock(Arc::new(|_request: Request<Incoming>| async move {
+            full_response(StatusCode::OK, b"ok")
+        }))
+        .await;
+        let shared = test_shared(upstream, 0, 4, 32 * 1024, 1);
+        let proxy = spawn_proxy(Arc::clone(&shared)).await;
+
+        // 415 Content-Encoding on /v1/messages
+        let res_415 = exchange(
+            proxy,
+            Some("127.0.0.2:0"),
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(status_of(&res_415), 415, "{res_415}");
+        let j_415 = json_of(&res_415);
+        assert_eq!(j_415["type"], "error");
+        assert_eq!(j_415["error"]["type"], "gateway_error");
+        assert!(j_415["error"]["message"].is_string());
+
+        // 400 Invalid JSON on /v1/messages
+        let res_400 = exchange(
+            proxy,
+            Some("127.0.0.2:0"),
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\n[1]",
+        )
+        .await;
+        assert_eq!(status_of(&res_400), 400, "{res_400}");
+        assert_eq!(json_of(&res_400)["type"], "error");
+
+        // 403 Foreign Origin on /v1/messages/count_tokens
+        let res_403 = exchange(
+            proxy,
+            None,
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(status_of(&res_403), 403, "{res_403}");
+        assert_eq!(json_of(&res_403)["type"], "error");
+
+        // OpenAI route keeps existing shape without top-level "type".
+        let res_openai = exchange(
+            proxy,
+            None,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(status_of(&res_openai), 403, "{res_openai}");
+        assert!(json_of(&res_openai).get("type").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn content_length_is_omitted_on_empty_get_head_options_delete_and_sent_on_post() {
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let seen_mock = Arc::clone(&seen_headers);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let seen_mock = Arc::clone(&seen_mock);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let first_line = text.lines().next().unwrap_or("").to_string();
+                    let has_cl = text
+                        .lines()
+                        .skip(1)
+                        .any(|l| l.to_ascii_lowercase().starts_with("content-length:"));
+                    seen_mock.lock().unwrap().push((first_line, has_cl));
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+        let proxy = spawn_proxy(test_shared(upstream, 0, 4, 32 * 1024, 1)).await;
+
+        for req in [
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "HEAD /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "DELETE /v1/cache HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ] {
+            let res = exchange(proxy, None, req).await;
+            assert_eq!(status_of(&res), 200, "{req} -> {res}");
+        }
+
+        let got = seen_headers.lock().unwrap().clone();
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert!(!got[0].1, "GET must not send Content-Length: {:?}", got[0]);
+        assert!(!got[1].1, "HEAD must not send Content-Length: {:?}", got[1]);
+        assert!(
+            !got[2].1,
+            "OPTIONS must not send Content-Length: {:?}",
+            got[2]
+        );
+        assert!(
+            !got[3].1,
+            "DELETE must not send Content-Length: {:?}",
+            got[3]
+        );
+        assert!(got[4].1, "POST 0 must send Content-Length: {:?}", got[4]);
+        assert!(got[5].1, "POST 2 must send Content-Length: {:?}", got[5]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_proxy_buffered_during_headers_wait_shuts_down_upstream_and_frees_permit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel();
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let _ = req_seen_tx.send(());
+            // Hold headers forever until proxy tears down the upstream socket.
+            let mut drain = [0u8; 16];
+            loop {
+                match socket.read(&mut drain).await {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(true);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let shared = test_shared(addr, 0, 4, 32 * 1024, 1);
+        let watch = ConnWatch::new();
+        let reservation = shared.scheduler.try_reserve(Role::Owner).unwrap();
+        let permit = reservation.admit(&watch).await.unwrap();
+        assert_eq!(shared.scheduler.snapshot().inflight_owner, 1);
+
+        let shared_task = Arc::clone(&shared);
+        let watch_task = Arc::clone(&watch);
+        let task = tokio::spawn(async move {
+            let uri: Uri = "/v1/chat/completions".parse().unwrap();
+            let _ = proxy_buffered(
+                &shared_task,
+                "127.0.0.1".parse().unwrap(),
+                Method::POST,
+                &uri,
+                HeaderMap::new(),
+                BufferedBody::from_bytes(Bytes::from_static(b"{}")),
+                &watch_task,
+                Some(permit),
+                false,
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), req_seen_rx)
+            .await
+            .expect("upstream did not receive request")
+            .unwrap();
+
+        // Cancel the future mid-headers_wait; UpstreamGuard must close the socket
+        // and release the scheduler permit immediately.
+        task.abort();
+        let _ = task.await;
+
+        let saw_eof = tokio::time::timeout(Duration::from_secs(2), eof_rx)
+            .await
+            .expect("UpstreamGuard did not shut down upstream socket on cancel")
+            .unwrap();
+        assert!(saw_eof);
+        assert_eq!(shared.scheduler.snapshot().inflight_owner, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_closed_after_final_frame_suppresses_clean_info_finished() {
+        let (mut body, _sender, shared, conn_aborted, peer_eof_rx, _release_tx) =
+            setup_deadline_body(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("expected data frame")
+            .expect("expected ok frame");
+        assert_eq!(frame.into_data().unwrap().as_ref(), b"hello");
+        assert!(body.guard.clean);
+
+        // Simulate response_watchdog cutting a stalled client after the final frame was handed.
+        body.watch.close();
+
+        let logs = capture_logs(|| drop(body));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !conn_aborted.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("closed watch drop must abort upstream connection task");
+
+        assert!(
+            logs.contains("DEBUG") && logs.contains("finished") && !logs.contains("INFO"),
+            "expected DEBUG finished (not INFO) when watch closed, got: {logs}"
+        );
+        assert_eq!(shared.scheduler.snapshot().inflight_owner, 0);
+        let saw_eof = tokio::time::timeout(Duration::from_secs(2), peer_eof_rx)
+            .await
+            .expect("upstream should observe socket shutdown")
+            .unwrap();
+        assert!(saw_eof);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn started_duration_and_total_deadline_include_headers_wait() {
+        let upstream = bind_mock(Arc::new(|_request: Request<Incoming>| async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            full_response(StatusCode::OK, b"ok")
+        }))
+        .await;
+        let shared = test_shared(upstream, 0, 4, 32 * 1024, 1);
+        let watch = ConnWatch::new();
+        let reservation = shared.scheduler.try_reserve(Role::Owner).unwrap();
+        let permit = reservation.admit(&watch).await.unwrap();
+        let uri: Uri = "/v1/chat/completions".parse().unwrap();
+        let response = proxy_buffered(
+            &shared,
+            "127.0.0.1".parse().unwrap(),
+            Method::POST,
+            &uri,
+            HeaderMap::new(),
+            BufferedBody::from_bytes(Bytes::from_static(b"{}")),
+            &watch,
+            Some(permit),
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let collected = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(collected.as_ref(), b"ok");
+        // If `started` began at send_request, elapsed >= 120ms; verify via DeadlineBody directly.
+        let reservation2 = shared.scheduler.try_reserve(Role::Owner).unwrap();
+        let permit2 = reservation2.admit(&watch).await.unwrap();
+        let response2 = proxy_buffered(
+            &shared,
+            "127.0.0.1".parse().unwrap(),
+            Method::POST,
+            &uri,
+            HeaderMap::new(),
+            BufferedBody::from_bytes(Bytes::from_static(b"{}")),
+            &watch,
+            Some(permit2),
+            false,
+        )
+        .await;
+        if let GwKind::Stream { inner } = &response2.body().kind {
+            assert!(
+                inner.guard.started.elapsed() >= Duration::from_millis(100),
+                "started must include headers_wait (prefill) time: {:?}",
+                inner.guard.started.elapsed()
+            );
+            assert!(
+                inner.total_deadline <= inner.guard.started + shared.config.upstream_total_timeout
+            );
+        } else {
+            panic!("expected streamed response body");
+        }
+        let _ = response2.into_body().collect().await.unwrap();
+    }
+
+    #[test]
+    fn buffered_body_forwards_multiple_chunks_without_copying() {
+        let mut chunks = VecDeque::new();
+        chunks.push_back(Bytes::from_static(b"hello "));
+        chunks.push_back(Bytes::from_static(b"world"));
+        let mut body = BufferedBody::from_chunks(chunks, 11);
+        assert_eq!(body.len(), 11);
+        assert_eq!(body.size_hint().exact(), Some(11));
+        assert!(!body.is_end_stream());
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let first = match Pin::new(&mut body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap(),
+            _ => panic!("expected first chunk"),
+        };
+        assert_eq!(first.as_ref(), b"hello ");
+        assert_eq!(body.size_hint().exact(), Some(5));
+
+        let second = match Pin::new(&mut body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap(),
+            _ => panic!("expected second chunk"),
+        };
+        assert_eq!(second.as_ref(), b"world");
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+
+        // Coalescing path (`into_bytes`) produces exact bytes.
+        let mut chunks = VecDeque::new();
+        chunks.push_back(Bytes::from_static(b"abc"));
+        chunks.push_back(Bytes::from_static(b"def"));
+        assert_eq!(
+            BufferedBody::from_chunks(chunks, 6).into_bytes().as_ref(),
+            b"abcdef"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_stall_increments_client_stalls_stat() {
+        let upstream = bind_streaming_mock(0).await;
+        let shared = test_shared(upstream, 0, 4, 32 * 1024, 1);
+        let proxy = spawn_proxy(Arc::clone(&shared)).await;
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        let mut stalled = socket.connect(proxy).await.unwrap();
+        stalled
+            .write_all(
+                b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        wait_for(&shared, "guest in flight", |s| s.inflight_guest == 1).await;
+        wait_for(&shared, "stalled guest cut", |s| s.inflight_guest == 0).await;
+
+        assert_eq!(shared.stats.client_stalls.load(Ordering::Relaxed), 1);
+        let status = exchange(
+            proxy,
+            None,
+            "GET /gateway/status HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(json_of(&status)["client_stalls"], 1);
+        drop(stalled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deadline_body_enforces_idle_timeout_after_streaming_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer_eof_tx, peer_eof_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                .await;
+            // Pause without finishing the chunked stream until proxy cuts it on idle timeout.
+            let mut buf = [0u8; 16];
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = peer_eof_tx.send(true);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let mut cfg = test_config(addr, 0, 4, 32 * 1024, 1);
+        cfg.upstream_idle_timeout = Duration::from_millis(120);
+        cfg.upstream_total_timeout = Duration::from_secs(5);
+        let shared = Arc::new(Shared::with_identity(cfg, Identity::from_fn(test_role)));
+        shared.scheduler.spawn_pump();
+
+        let watch = ConnWatch::new();
+        let reservation = shared.scheduler.try_reserve(Role::Owner).unwrap();
+        let permit = reservation.admit(&watch).await.unwrap();
+        let uri: Uri = "/v1/chat/completions".parse().unwrap();
+        let mut response = proxy_buffered(
+            &shared,
+            "127.0.0.1".parse().unwrap(),
+            Method::POST,
+            &uri,
+            HeaderMap::new(),
+            BufferedBody::from_bytes(Bytes::from_static(b"{}")),
+            &watch,
+            Some(permit),
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // First chunk arrives promptly.
+        let first = response
+            .body_mut()
+            .frame()
+            .await
+            .expect("first frame")
+            .expect("ok frame")
+            .into_data()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"hello");
+
+        // Second frame times out on idle deadline.
+        let second = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+            .await
+            .expect("idle timeout did not fire")
+            .expect("expected error frame");
+        assert!(matches!(second, Err(BodyError::Idle)), "{second:?}");
+
+        let logs = capture_logs(|| drop(response));
+        assert!(
+            logs.contains("WARN") && logs.contains("upstream stream timed out"),
+            "expected WARN upstream stream timed out, got: {logs}"
+        );
+        assert_eq!(shared.scheduler.snapshot().inflight_owner, 0);
+        let saw_eof = tokio::time::timeout(Duration::from_secs(2), peer_eof_rx)
+            .await
+            .expect("upstream should observe socket shutdown on idle timeout")
+            .unwrap();
+        assert!(saw_eof);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_gpu_timeouts_and_watchdog_differentiate_short_metadata_and_ui_sse() {
+        assert!(is_ui_stream_route("/api/logs/stream"));
+        assert!(is_ui_stream_route("/api/state/stream/"));
+        assert!(!is_ui_stream_route("/health"));
+        assert!(!is_ui_stream_route("/tokenize"));
+
+        let upstream = bind_mock(Arc::new(|_request: Request<Incoming>| async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tokio::spawn(async move {
+                let _ = tx.send(Bytes::from_static(b"data: ping\n\n")).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            Response::new(
+                super::ChanBody { rx }
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+        }))
+        .await;
+        let mut cfg = test_config(upstream, 0, 4, 32 * 1024, 1);
+        cfg.upstream_idle_timeout = Duration::from_secs(600);
+        cfg.upstream_total_timeout = Duration::from_secs(3600);
+        let shared = Arc::new(Shared::with_identity(cfg, Identity::from_fn(test_role)));
+        shared.scheduler.spawn_pump();
+        let watch = ConnWatch::new();
+
+        // Short metadata bypass: capped to BYPASS_BODY_TIMEOUT (30s), no watchdog spawned.
+        let meta_uri: Uri = "/health".parse().unwrap();
+        let meta_res = proxy_buffered(
+            &shared,
+            "127.0.0.1".parse().unwrap(),
+            Method::GET,
+            &meta_uri,
+            HeaderMap::new(),
+            BufferedBody::from_bytes(Bytes::new()),
+            &watch,
+            None,
+            false,
+        )
+        .await;
+        if let GwKind::Stream { inner } = &meta_res.body().kind {
+            assert_eq!(inner.idle, BYPASS_BODY_TIMEOUT);
+            assert!(inner.guard.watchdog.is_none());
+        } else {
+            panic!("expected stream body");
+        }
+        drop(meta_res);
+
+        // Long UI SSE stream: keeps full upstream_idle_timeout and spawns watchdog.
+        let sse_uri: Uri = "/api/logs/stream".parse().unwrap();
+        let sse_res = proxy_buffered(
+            &shared,
+            "127.0.0.1".parse().unwrap(),
+            Method::GET,
+            &sse_uri,
+            HeaderMap::new(),
+            BufferedBody::from_bytes(Bytes::new()),
+            &watch,
+            None,
+            true,
+        )
+        .await;
+        if let GwKind::Stream { inner } = &sse_res.body().kind {
+            assert_eq!(inner.idle, Duration::from_secs(600));
+            assert!(inner.guard.watchdog.is_some());
+        } else {
+            panic!("expected stream body");
+        }
+        drop(sse_res);
     }
 }

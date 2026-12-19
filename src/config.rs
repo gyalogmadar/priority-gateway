@@ -6,7 +6,7 @@ use std::time::Duration;
 use http::HeaderValue;
 use serde::Deserialize;
 
-use crate::schedule::Mode;
+use crate::schedule::{default_min_owner_reserve, Mode};
 
 const MAX_BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Upper bound for every duration setting; larger values would overflow clock arithmetic.
@@ -22,6 +22,8 @@ pub struct Config {
     pub guest_queue_limit: usize,
     pub owner_queue_limit: usize,
     pub parallelism: usize,
+    /// Owner slots held back from guest borrowing in `fair` mode.
+    pub min_owner_reserve: usize,
     pub mode: Mode,
     pub max_connections: usize,
     /// The most connections one remote peer may hold at once.
@@ -59,6 +61,8 @@ struct FileConfig {
     owner_queue_limit: usize,
     #[serde(default = "default_parallelism")]
     parallelism: usize,
+    #[serde(default)]
+    min_owner_reserve: Option<usize>,
     #[serde(default = "default_mode")]
     mode: String,
     #[serde(default = "default_max_connections")]
@@ -203,6 +207,18 @@ impl Config {
         } else {
             mode
         };
+        let owner_share = file.parallelism - file.parallelism / 2;
+        let max_reserve = if file.parallelism >= 2 { owner_share } else { 0 };
+        let min_owner_reserve = match file.min_owner_reserve {
+            None => default_min_owner_reserve(file.parallelism),
+            Some(requested) if requested > max_reserve => {
+                warnings.push(format!(
+                    "min_owner_reserve ({requested}) exceeds owner fair share ({max_reserve}); clamping to {max_reserve}"
+                ));
+                max_reserve
+            }
+            Some(requested) => requested,
+        };
         for (name, secs) in [
             ("idle_hold_secs", file.idle_hold_secs),
             ("lend_after_secs", file.lend_after_secs),
@@ -226,7 +242,7 @@ impl Config {
             ("client_stall_secs", file.client_stall_secs),
         ] {
             if secs > MAX_SECS {
-                return Err(format!("{name} must be at most {MAX_SECS} (one year)").into());
+                return Err(format!("{name} must be at most {MAX_SECS} (one year)"));
             }
         }
         if file.max_connections < file.guest_queue_limit + file.owner_queue_limit + 8 {
@@ -292,6 +308,7 @@ impl Config {
             guest_queue_limit: file.guest_queue_limit,
             owner_queue_limit: file.owner_queue_limit,
             parallelism: file.parallelism,
+            min_owner_reserve,
             mode,
             max_connections: file.max_connections,
             max_connections_per_peer: file.max_connections_per_peer,
@@ -345,6 +362,7 @@ mod tests {
             guest_queue_limit: 4,
             owner_queue_limit: 16,
             parallelism: 1,
+            min_owner_reserve: None,
             mode: "priority".into(),
             max_connections: 64,
             max_connections_per_peer: 24,
@@ -357,7 +375,7 @@ mod tests {
             drain_secs: 180,
             client_stall_secs: 60,
             guest_max_output_tokens: 65_536,
-            owner_logins: vec!["unknownliviu@github".into()],
+            owner_logins: vec!["alice@github".into()],
             owner_node_names: vec![],
             guest_node_names: vec![],
             tailscale_socket: "/run/tailscale/tailscaled.sock".into(),
@@ -456,5 +474,76 @@ mod tests {
         let mut file = base();
         file.parallelism = 0;
         assert!(Config::from_file(file).is_err());
+    }
+
+    #[test]
+    fn min_owner_reserve_defaults_by_parallelism() {
+        let one = Config::from_file(base()).unwrap();
+        assert_eq!(one.min_owner_reserve, 0);
+        assert!(one.warnings.is_empty());
+
+        let mut two = base();
+        two.parallelism = 2;
+        let two = Config::from_file(two).unwrap();
+        assert_eq!(two.min_owner_reserve, 1);
+        assert!(two.warnings.is_empty());
+
+        let mut eight = base();
+        eight.parallelism = 8;
+        let eight = Config::from_file(eight).unwrap();
+        assert_eq!(eight.min_owner_reserve, 1);
+        assert!(eight.warnings.is_empty());
+    }
+
+    #[test]
+    fn min_owner_reserve_parses_from_toml_and_is_optional() {
+        let omitted = r#"
+            listen = ["127.0.0.1:8081"]
+            upstream = "http://127.0.0.1:18081"
+            parallelism = 8
+            mode = "fair"
+        "#;
+        let cfg = Config::from_file(toml::from_str(omitted).unwrap()).unwrap();
+        assert_eq!(cfg.min_owner_reserve, 1);
+        assert!(cfg.warnings.is_empty());
+
+        let explicit_zero = r#"
+            listen = ["127.0.0.1:8081"]
+            upstream = "http://127.0.0.1:18081"
+            parallelism = 8
+            mode = "fair"
+            min_owner_reserve = 0
+        "#;
+        let cfg = Config::from_file(toml::from_str(explicit_zero).unwrap()).unwrap();
+        assert_eq!(cfg.min_owner_reserve, 0);
+        assert!(cfg.warnings.is_empty());
+
+        let explicit_two = r#"
+            listen = ["127.0.0.1:8081"]
+            upstream = "http://127.0.0.1:18081"
+            parallelism = 8
+            mode = "fair"
+            min_owner_reserve = 2
+        "#;
+        let cfg = Config::from_file(toml::from_str(explicit_two).unwrap()).unwrap();
+        assert_eq!(cfg.min_owner_reserve, 2);
+        assert!(cfg.warnings.is_empty());
+    }
+
+    #[test]
+    fn min_owner_reserve_clamps_above_owner_fair_share_with_warning() {
+        let mut eight = base();
+        eight.parallelism = 8;
+        eight.min_owner_reserve = Some(5);
+        let cfg = Config::from_file(eight).unwrap();
+        assert_eq!(cfg.min_owner_reserve, 4);
+        assert_eq!(cfg.warnings.len(), 1);
+
+        let mut one = base();
+        one.parallelism = 1;
+        one.min_owner_reserve = Some(2);
+        let cfg = Config::from_file(one).unwrap();
+        assert_eq!(cfg.min_owner_reserve, 0);
+        assert_eq!(cfg.warnings.len(), 1);
     }
 }

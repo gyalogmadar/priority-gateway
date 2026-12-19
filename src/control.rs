@@ -1,9 +1,10 @@
-//! The control token. `POST /gateway/mode` needs it in `X-Gateway-Token`, so
-//! only a process of the user running the gateway, which can read the 0600 file
-//! in its 0700 runtime directory, can switch modes. Loopback TCP carries no peer
-//! credential: without the token, any local account (a system daemon, a
-//! container with host networking) could switch the mode. The token is new on
-//! every start; `scripts/gateway-mode` reads it each time.
+//! The control token. `POST /gateway/mode` and `POST /gateway/parallelism` need
+//! it in `X-Gateway-Token`, so only a process of the user running the gateway,
+//! which can read the 0600 file in its 0700 runtime directory, can change live
+//! scheduler settings. Loopback TCP carries no peer credential: without the
+//! token, any local account (a system daemon, a container with host networking)
+//! could alter the gateway. The token is new on every start;
+//! `scripts/gateway-mode` and `scripts/gateway-parallelism` read it each time.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};

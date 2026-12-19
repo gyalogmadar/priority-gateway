@@ -57,8 +57,9 @@ to look at first:
 | --- | --- |
 | `listen` | Loopback, plus this machine's Tailscale addresses (`tailscale ip`) to serve the tailnet. |
 | `upstream` | The server, `http://127.0.0.1:<port>`. Must be a loopback IP literal. Make the server itself listen on loopback only, or clients can go around the gateway. |
-| `parallelism` | Exactly the server's slot count (llama.cpp `--parallel`). Higher and the server queues requests itself, first come first served, so priority is lost. |
+| `parallelism` | Exactly the server's slot count (llama.cpp `--parallel`). Higher and the server queues requests itself, first come first served, so priority is lost. Can also be changed live with [`scripts/gateway-parallelism`](scripts/gateway-parallelism). |
 | `mode` | `priority` or `fair` (see below). |
+| `min_owner_reserve` | Owner slots held back from guest borrowing in `fair` mode (default `1` when `parallelism >= 2`, `0` otherwise). |
 | `owner_logins`, `owner_node_names`, `guest_node_names` | Who counts as the owner (see below). |
 | `guest_max_output_tokens` | The longest answer a guest may ask for. |
 
@@ -73,28 +74,38 @@ setting.
   in between two of your requests.
 - **fair**: owner and guests each get half the slots; the owner gets the odd one.
   When one side has nothing queued and has neither started nor finished a
-  request for `lend_after_secs` (5), its unused share is lent to the other side.
-  The loan comes back with the next request that finishes. Needs
-  `parallelism >= 2`; with 1 the gateway warns and runs in priority mode.
+  request for `lend_after_secs` (5), its unused share is lent to the other side,
+  except that up to `min_owner_reserve` owner slots (default `1` when
+  `parallelism >= 2`) are held back from guest borrowing so the owner can return
+  without waiting for a full guest burst to drain. An actively running owner is
+  not stripped of its share. The loan comes back with the next request that
+  finishes. Needs `parallelism >= 2`; with 1 the gateway warns and runs in
+  priority mode.
 
 Running requests are never cancelled when a slot changes hands; only who gets
 the next free slot changes.
 
-Switch while running with [`scripts/gateway-mode`](scripts/gateway-mode):
+Switch mode or adjust `parallelism` while running with
+[`scripts/gateway-mode`](scripts/gateway-mode) and
+[`scripts/gateway-parallelism`](scripts/gateway-parallelism):
 
 ```sh
-scripts/gateway-mode            # print the mode
-scripts/gateway-mode fair       # or: priority, toggle
+scripts/gateway-mode                 # print the mode
+scripts/gateway-mode fair            # or: priority, toggle
+scripts/gateway-parallelism          # print current parallelism
+scripts/gateway-parallelism 4        # update live and persist to config.toml
+scripts/gateway-parallelism --no-persist 4   # update live only (e.g. ExecStartPost)
 ```
 
-The switch takes effect at once and is written back to the config, so it
-survives a restart. The script finds the gateway at `PRIORITY_GATEWAY_URL`
-(default `http://127.0.0.1:8081`) and the config at `PRIORITY_GATEWAY_CONFIG`
-(default `~/.config/priority-gateway/config.toml`). Switching needs the control
+Updates take effect at once and (unless `--no-persist` is passed) are written
+atomically back to the config, so they survive a restart. Both scripts find the
+gateway at `PRIORITY_GATEWAY_URL` (default `http://127.0.0.1:8081`) and the
+config at `PRIORITY_GATEWAY_CONFIG` (default
+`~/.config/priority-gateway/config.toml`). Changing settings needs the control
 token the gateway writes at each start to
 `$XDG_RUNTIME_DIR/priority-gateway/control-token` (mode 0600, so only your user
-can switch); if that directory is not writable the gateway starts anyway with
-switching turned off.
+can change them); if that directory is not writable the gateway starts anyway
+with live updates turned off.
 
 ## Owner and guests
 
@@ -143,17 +154,23 @@ Anything else gets 404, is logged as `refused: route not open to guests`, and
 is counted in `refused_guest_route`. If a guest's client breaks, look for that
 line: it names the route the client needed.
 
-Some cheap reads skip the queue for everyone, so a health poll never takes a
-slot: `GET /health`, `/healthz`, `/metrics`, `/slots`, `/props`, `/v1/models`
-and `/v1/models/<id>`. Guests can read these too. Check what your server shows
-there. llama.cpp's `/slots` has no prompt text unless the server runs with
-`LLAMA_SERVER_SLOTS_DEBUG`, or you can turn it off with `--no-slots`.
+Some cheap non-GPU reads and metadata/UI routes skip the inference queue so a
+health poll, token count, or owner dashboard tab never takes a GPU slot:
+`GET /health`, `/healthz`, `/props`, `/v1/models`, `/v1/models/<id>`,
+`/models`, `/models/<id>`, `/v1/messages/count_tokens`, `/tokenize`, and
+owner-only diagnostics/UI routes (`/metrics`, `/slots`, `/web/*`, etc.).
+Identity, guest route allowlists, and browser `Origin`/`Host` checks run before
+bypass dispatch, so guests can only reach the routes listed above (never
+`/slots` or `/metrics`).
 
 **Output cap.** If a guest's generation asks for more than
-`guest_max_output_tokens` (65536), or for a negative or null limit, the limit is
-lowered to the cap. If the request names no limit, the cap is added in the
-field that route uses (`max_tokens`, `max_output_tokens`, `n_predict`,
-`max_length`, or Ollama's `options.num_predict`). This stops a reply that never
+`guest_max_output_tokens` (65536), or for a zero, negative, non-numeric, or
+null limit, the limit is lowered to the cap. If the request names no limit for
+that route, the cap is added in the field that route uses (`max_tokens`,
+`max_output_tokens`, `n_predict`, `max_length`, or Ollama's
+`options.num_predict`). When the cap is enabled (`> 0`), compressed guest
+generation bodies (`Content-Encoding`) are refused with 415 and malformed or
+non-object JSON payloads are refused with 400. This stops a reply that never
 ends from holding a guest slot until the context is full. Set it to 0 to turn
 the cap off. The owner is never capped.
 
@@ -163,11 +180,12 @@ the cap off. The owner is never capped.
 curl -s http://127.0.0.1:8081/gateway/status | jq
 ```
 
-This only answers loopback clients. It shows the mode, requests in flight and
-waiting per side, how long each in-flight request has run (`inflight_ages`),
-open connections, and counters: admitted, rejected because the queue was full,
-upstream errors, guest outputs capped, refused guest routes and refused web
-pages.
+This only answers loopback clients. It shows the mode, `parallelism`,
+`min_owner_reserve`, queue limits (`owner_queue_limit`, `guest_queue_limit`),
+requests in flight and waiting per side, how long each in-flight request has
+run (`inflight_ages`), open connections, and counters: admitted, rejected
+because the queue was full, upstream errors, `client_stalls`, guest outputs
+capped, refused guest routes and refused web pages.
 
 The log has one line per admitted and finished request, with the peer address,
 its role, the path, how long it waited and how long it ran. Request and
@@ -251,8 +269,8 @@ servers and for the thresholds.
 - The gateway trusts whatever answers on the upstream port. On a machine shared
   with other local users, someone else could take that port while your server
   is down.
-- Mode switching and `/gateway/status` answer loopback clients only, and
-  switching also needs the control token.
+- Mode/parallelism updates and `/gateway/status` answer loopback clients only
+  (with `Host` and `Origin` checks), and updates also need the control token.
 
 ## Tests
 

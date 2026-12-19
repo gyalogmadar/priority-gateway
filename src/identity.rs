@@ -16,7 +16,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::UnixStream;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::schedule::Role;
 
@@ -27,6 +27,9 @@ const POSITIVE_TTL: Duration = Duration::from_secs(600);
 const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 const ERROR_TTL: Duration = Duration::from_secs(5);
 const WARN_INTERVAL: Duration = Duration::from_secs(30);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const RETRY_INITIAL: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(60);
 const WHOIS_BODY_LIMIT: usize = 1024 * 1024;
 const STATUS_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -165,44 +168,7 @@ impl Identity {
         if status != StatusCode::OK {
             return Err(format!("tailscale status returned {status}"));
         }
-        let parsed: StatusFile = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("tailscale status json: {err}"))?;
-        let mut ips = HashSet::new();
-        for raw in &parsed.this.ips {
-            match raw.parse::<IpAddr>() {
-                Ok(ip) => {
-                    ips.insert(normalize(ip));
-                }
-                Err(err) => {
-                    warn!(addr = %raw, error = %err, "ignored tailscale self address");
-                }
-            }
-        }
-        let mut owner_user_ids = HashSet::new();
-        owner_user_ids.insert(parsed.this.user_id);
-        for user in parsed.user.values() {
-            if tailscale
-                .owner_logins
-                .iter()
-                .any(|login| login == &user.login_name)
-            {
-                owner_user_ids.insert(user.id);
-            }
-        }
-        let dns_name = magic_name(&parsed.this.dns_name);
-        let (short_name, dns_suffix) = match dns_name.split_once('.') {
-            Some((short, suffix)) => (short.to_string(), suffix.to_string()),
-            None => (dns_name.clone(), String::new()),
-        };
-        let info = SelfInfo {
-            node_id: parsed.this.id,
-            user_id: parsed.this.user_id,
-            ips,
-            owner_user_ids,
-            dns_suffix,
-            dns_name,
-            short_name,
-        };
+        let info = parse_status(&bytes, &tailscale.owner_logins)?;
         *tailscale.lock_self_mut() = Some(info);
         let mut cache = tailscale
             .cache
@@ -220,10 +186,21 @@ impl Identity {
             Inner::Fn(_) => return,
         }
         tokio::spawn(async move {
+            let mut retry_backoff = RETRY_INITIAL;
             loop {
-                tokio::time::sleep(Duration::from_secs(300)).await;
-                if let Err(err) = self.refresh_self().await {
-                    self.warn_throttled(&err);
+                let was_ready = self.ready();
+                let delay = next_refresh_delay(was_ready, &mut retry_backoff);
+                tokio::time::sleep(delay).await;
+                match self.refresh_self().await {
+                    Ok(()) => {
+                        if !was_ready {
+                            info!("tailscale status recovered");
+                        }
+                        retry_backoff = RETRY_INITIAL;
+                    }
+                    Err(err) => {
+                        self.warn_throttled(&err);
+                    }
                 }
             }
         });
@@ -251,14 +228,21 @@ impl Identity {
         }
         let outcome = match whois(tailscale, ip).await {
             Ok(Some(view)) => {
+                let guard = tailscale.lock_self();
+                let self_info = guard.as_ref();
                 let role = decide(
                     &view,
-                    tailscale.lock_self().as_ref(),
+                    self_info,
                     &tailscale.owner_logins,
                     &tailscale.owner_node_names,
                     &tailscale.guest_node_names,
                 );
-                (role, POSITIVE_TTL)
+                let ttl = if self_info.is_some() {
+                    POSITIVE_TTL
+                } else {
+                    ERROR_TTL
+                };
+                (role, ttl)
             }
             Ok(None) => (Role::Guest, NEGATIVE_TTL),
             Err(err) => {
@@ -325,6 +309,77 @@ impl Tailscale {
     }
 }
 
+fn next_refresh_delay(ready: bool, retry_backoff: &mut Duration) -> Duration {
+    if ready {
+        *retry_backoff = RETRY_INITIAL;
+        REFRESH_INTERVAL
+    } else {
+        let delay = *retry_backoff;
+        *retry_backoff = (*retry_backoff * 2).min(RETRY_MAX);
+        delay
+    }
+}
+
+fn is_tagged_devices_login(login: &str) -> bool {
+    login.eq_ignore_ascii_case("tagged-devices")
+}
+
+fn parse_status(bytes: &[u8], owner_logins: &[String]) -> Result<SelfInfo, String> {
+    let parsed: StatusFile =
+        serde_json::from_slice(bytes).map_err(|err| format!("tailscale status json: {err}"))?;
+    let mut ips = HashSet::new();
+    for raw in &parsed.this.ips {
+        match raw.parse::<IpAddr>() {
+            Ok(ip) => {
+                ips.insert(normalize(ip));
+            }
+            Err(err) => {
+                warn!(addr = %raw, error = %err, "ignored tailscale self address");
+            }
+        }
+    }
+    let self_is_tagged = parsed
+        .this
+        .tags
+        .as_ref()
+        .is_some_and(|tags| !tags.is_empty())
+        || parsed
+            .user
+            .values()
+            .any(|u| u.id == parsed.this.user_id && is_tagged_devices_login(&u.login_name));
+    let self_user_id = if self_is_tagged || parsed.this.user_id == 0 {
+        0
+    } else {
+        parsed.this.user_id
+    };
+    let mut owner_user_ids = HashSet::new();
+    if self_user_id != 0 {
+        owner_user_ids.insert(self_user_id);
+    }
+    for user in parsed.user.values() {
+        if user.id != 0
+            && !is_tagged_devices_login(&user.login_name)
+            && owner_logins.iter().any(|login| login == &user.login_name)
+        {
+            owner_user_ids.insert(user.id);
+        }
+    }
+    let dns_name = magic_name(&parsed.this.dns_name);
+    let (short_name, dns_suffix) = match dns_name.split_once('.') {
+        Some((short, suffix)) => (short.to_string(), suffix.to_string()),
+        None => (dns_name.clone(), String::new()),
+    };
+    Ok(SelfInfo {
+        node_id: parsed.this.id,
+        user_id: self_user_id,
+        ips,
+        owner_user_ids,
+        dns_suffix,
+        dns_name,
+        short_name,
+    })
+}
+
 fn decide(
     view: &WhoisView,
     self_info: Option<&SelfInfo>,
@@ -332,21 +387,27 @@ fn decide(
     owner_node_names: &HashSet<String>,
     guest_node_names: &HashSet<String>,
 ) -> Role {
-    if node_listed(&view.name, guest_node_names, self_info) {
+    if guest_node_listed(&view.name, guest_node_names, self_info) {
         return Role::Guest;
     }
     if node_listed(&view.name, owner_node_names, self_info) {
         return Role::Owner;
     }
+    let is_tagged_peer = is_tagged_devices_login(&view.login);
     if let Some(info) = self_info {
-        if view.node_id == info.node_id
-            || view.node_user == info.user_id
-            || info.owner_user_ids.contains(&view.login_id)
-        {
+        let same_node = info.node_id != 0 && view.node_id == info.node_id;
+        let same_human_user =
+            !is_tagged_peer && info.user_id != 0 && view.node_user == info.user_id;
+        let owner_uid =
+            !is_tagged_peer && view.login_id != 0 && info.owner_user_ids.contains(&view.login_id);
+        if same_node || same_human_user || owner_uid {
             return Role::Owner;
         }
     }
-    if !view.login.is_empty() && owner_logins.iter().any(|login| login == &view.login) {
+    if !is_tagged_peer
+        && !view.login.is_empty()
+        && owner_logins.iter().any(|login| login == &view.login)
+    {
         return Role::Owner;
     }
     Role::Guest
@@ -410,6 +471,40 @@ async fn whois(tailscale: &Tailscale, ip: IpAddr) -> Result<Option<WhoisView>, S
         login,
         login_id,
     }))
+}
+
+/// Whether a node's MagicDNS name is listed as a guest override (denylist).
+///
+/// Unlike [`node_listed`] (used for owner allowlists), plain (dotless) entries
+/// MUST fail CLOSED when `self_info` (and therefore this tailnet's DNS suffix)
+/// is unavailable: we match on the first DNS label (and treat an empty node
+/// name as listed) so a demoted device can never fall through to `owner_logins`
+/// during a degraded boot window.
+fn guest_node_listed(name: &str, listed: &HashSet<String>, self_info: Option<&SelfInfo>) -> bool {
+    if listed.is_empty() {
+        return false;
+    }
+    if name.is_empty() {
+        return true;
+    }
+    let suffix = self_info.map(|info| info.dns_suffix.as_str()).unwrap_or("");
+    let first_label = name.split('.').next().unwrap_or("");
+    listed.iter().any(|entry| {
+        let entry = entry.trim_end_matches('.').to_ascii_lowercase();
+        if entry.is_empty() {
+            return false;
+        }
+        if entry.contains('.') {
+            name == entry
+        } else if !suffix.is_empty() {
+            name.len() == entry.len() + 1 + suffix.len()
+                && name.starts_with(&entry)
+                && name[entry.len()..].starts_with('.')
+                && name.ends_with(suffix)
+        } else {
+            first_label == entry
+        }
+    })
 }
 
 /// Whether a node's MagicDNS name is listed. A plain entry (`old-myhost`)
@@ -514,6 +609,8 @@ struct StatusSelf {
     ips: Vec<String>,
     #[serde(default, rename = "DNSName")]
     dns_name: String,
+    #[serde(default, rename = "Tags")]
+    tags: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -609,13 +706,13 @@ mod tests {
 
     #[test]
     fn owner_login_beats_everyone_else_and_failure_is_not_owner() {
-        let logins = vec!["unknownliviu@github".into()];
+        let logins = vec!["alice@github".into()];
         let owners = HashSet::new();
         let guests = HashSet::new();
         let info = self_info();
         assert_eq!(
             decide(
-                &view("unknownliviu@github", "phone", 5, 99),
+                &view("alice@github", "phone", 5, 99),
                 Some(&info),
                 &logins,
                 &owners,
@@ -657,13 +754,13 @@ mod tests {
 
     #[test]
     fn node_name_overrides_can_demote_an_owner_login() {
-        let logins = vec!["unknownliviu@github".into()];
+        let logins = vec!["alice@github".into()];
         let owners = HashSet::new();
         let guests = HashSet::from(["Guest-Laptop".into()]);
         assert_eq!(
             decide(
                 &view(
-                    "unknownliviu@github",
+                    "alice@github",
                     "guest-laptop.tail111111.ts.net.",
                     5,
                     99
@@ -679,7 +776,7 @@ mod tests {
 
     #[test]
     fn node_names_match_only_control_names_in_this_tailnet() {
-        let logins = vec!["unknownliviu@github".into()];
+        let logins = vec!["alice@github".into()];
         let owners = HashSet::from(["old-myhost".into()]);
         let guests = HashSet::new();
         let info = self_info();
@@ -697,12 +794,7 @@ mod tests {
         // A guest whose device calls itself old-myhost lives in another tailnet.
         assert_eq!(
             role(
-                &view(
-                    "someone@github",
-                    "old-myhost.tail222222.ts.net.",
-                    7,
-                    3
-                ),
+                &view("someone@github", "old-myhost.tail222222.ts.net.", 7, 3),
                 Some(&info)
             ),
             Role::Guest
@@ -741,6 +833,213 @@ mod tests {
                 &guests
             ),
             Role::Owner
+        );
+    }
+
+    #[test]
+    fn guest_node_names_fail_closed_when_self_info_unavailable() {
+        let logins = vec!["alice@github".into()];
+        let owners = HashSet::new();
+        let guests = HashSet::from(["Guest-Laptop".into()]);
+        // Plain (dotless) guest_node_names MUST NOT fall through to owner_logins
+        // when self_info is None (e.g. tailscaled status unavailable at boot).
+        assert_eq!(
+            decide(
+                &view(
+                    "alice@github",
+                    "guest-laptop.tail111111.ts.net.",
+                    5,
+                    99
+                ),
+                None,
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Guest
+        );
+        // Empty node name also fails closed when guest_node_names is non-empty.
+        assert_eq!(
+            decide(
+                &view("alice@github", "", 5, 99),
+                None,
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Guest
+        );
+        // Unrelated device of the owner still resolves via owner_logins.
+        assert_eq!(
+            decide(
+                &view("alice@github", "phone.tail111111.ts.net.", 6, 99),
+                None,
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Owner
+        );
+    }
+
+    #[test]
+    fn login_id_zero_and_tagged_devices_do_not_escalate_to_owner() {
+        let logins = vec!["alice@github".into()];
+        let owners = HashSet::new();
+        let guests = HashSet::new();
+
+        // Even if owner_user_ids somehow held 0, a peer with login_id == 0
+        // (missing UserProfile) must never match.
+        let mut info_with_zero = self_info();
+        info_with_zero.owner_user_ids.insert(0);
+        assert_eq!(
+            decide(
+                &WhoisView {
+                    node_id: 77,
+                    node_user: 77,
+                    name: format!("stranger.{SUFFIX}"),
+                    login: String::new(),
+                    login_id: 0,
+                },
+                Some(&info_with_zero),
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Guest
+        );
+
+        // If this host is tagged (`tagged-devices`), parse_status strips its
+        // synthetic tagged-devices UserID so other tagged devices do NOT get Owner.
+        let tagged_status = br#"{
+            "Self": {
+                "NodeID": 10,
+                "UserID": 5555,
+                "TailscaleIPs": ["100.64.0.10"],
+                "DNSName": "gpu-box.tail111111.ts.net.",
+                "Tags": ["tag:inference"]
+            },
+            "User": {
+                "5555": {"ID": 5555, "LoginName": "tagged-devices"},
+                "99": {"ID": 99, "LoginName": "alice@github"}
+            }
+        }"#;
+        let tagged_info = parse_status(tagged_status, &logins).expect("parse tagged status");
+        assert_eq!(tagged_info.user_id, 0);
+        assert!(!tagged_info.owner_user_ids.contains(&5555));
+        assert!(tagged_info.owner_user_ids.contains(&99));
+
+        // Another tagged device sharing UserID 5555 stays Guest.
+        assert_eq!(
+            decide(
+                &WhoisView {
+                    node_id: 11,
+                    node_user: 5555,
+                    name: format!("other-tagged.{SUFFIX}"),
+                    login: "tagged-devices".into(),
+                    login_id: 5555,
+                },
+                Some(&tagged_info),
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Guest
+        );
+        // This host itself (same NodeID 10) is still Owner.
+        assert_eq!(
+            decide(
+                &WhoisView {
+                    node_id: 10,
+                    node_user: 5555,
+                    name: format!("gpu-box.{SUFFIX}"),
+                    login: "tagged-devices".into(),
+                    login_id: 5555,
+                },
+                Some(&tagged_info),
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Owner
+        );
+        // Human owner login still gets Owner on a tagged host.
+        assert_eq!(
+            decide(
+                &WhoisView {
+                    node_id: 12,
+                    node_user: 99,
+                    name: format!("laptop.{SUFFIX}"),
+                    login: "alice@github".into(),
+                    login_id: 99,
+                },
+                Some(&tagged_info),
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Owner
+        );
+        // Also detect tagged-devices via User map even when Tags is null/omitted.
+        let tagged_via_user_only = br#"{
+            "Self": {
+                "NodeID": 10,
+                "UserID": 5555,
+                "TailscaleIPs": ["100.64.0.10"],
+                "DNSName": "gpu-box.tail111111.ts.net.",
+                "Tags": null
+            },
+            "User": {
+                "5555": {"ID": 5555, "LoginName": "tagged-devices"}
+            }
+        }"#;
+        let tagged_info2 = parse_status(tagged_via_user_only, &logins).expect("parse null tags");
+        assert_eq!(tagged_info2.user_id, 0);
+        assert!(!tagged_info2.owner_user_ids.contains(&5555));
+
+        // Even if SelfInfo had a non-zero user_id equal to a tagged peer's
+        // node_user, decide() still refuses to grant Owner to `tagged-devices`.
+        let mut fake_tagged_info = self_info();
+        fake_tagged_info.user_id = 5555;
+        fake_tagged_info.owner_user_ids.insert(5555);
+        assert_eq!(
+            decide(
+                &WhoisView {
+                    node_id: 99,
+                    node_user: 5555,
+                    name: format!("random-tagged.{SUFFIX}"),
+                    login: "tagged-devices".into(),
+                    login_id: 5555,
+                },
+                Some(&fake_tagged_info),
+                &logins,
+                &owners,
+                &guests
+            ),
+            Role::Guest
+        );
+    }
+
+    #[test]
+    fn refresh_backoff_doubles_from_2s_to_60s_and_resets_when_ready() {
+        let mut backoff = RETRY_INITIAL;
+        let expected = [2, 4, 8, 16, 32, 60, 60];
+        for secs in expected {
+            assert_eq!(
+                next_refresh_delay(false, &mut backoff),
+                Duration::from_secs(secs)
+            );
+        }
+        // Once ready, returns normal 300s interval and resets backoff to 2s.
+        assert_eq!(
+            next_refresh_delay(true, &mut backoff),
+            Duration::from_secs(300)
+        );
+        assert_eq!(backoff, Duration::from_secs(2));
+        // If not ready again, starts back at 2s.
+        assert_eq!(
+            next_refresh_delay(false, &mut backoff),
+            Duration::from_secs(2)
         );
     }
 

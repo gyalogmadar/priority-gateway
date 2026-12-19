@@ -8,11 +8,13 @@
 //!
 //! Two modes share those slots out, and the mode can change while running:
 //! - `priority`: the owner takes every free slot first; guests run only once
-//!   the owner is idle.
+//!   the owner has nothing running or uploading and has been idle for `idle_hold`.
 //! - `fair`: guests get half the slots (rounded down) and the owner the rest,
 //!   so with two slots each side has one. A share nobody is using is lent to
-//!   the other side once its own side has been quiet for `lend_after`; the
-//!   next slot that frees up goes back to the side under its share.
+//!   the other side once its own side has been quiet for `lend_after` (while
+//!   an actively running owner never has its share lent out, and at least
+//!   `min_owner_reserve` owner slot(s) remain unlent for a returning owner);
+//!   the next slot that frees up goes back to the side under its share.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -82,6 +84,9 @@ pub enum AdmitError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub mode: Mode,
+    pub parallelism: usize,
+    pub owner_queue_limit: usize,
+    pub guest_queue_limit: usize,
     pub inflight_owner: usize,
     pub inflight_guest: usize,
     pub owner_waiting: usize,
@@ -89,6 +94,11 @@ pub struct Snapshot {
     pub owner_idle: Option<Duration>,
     /// Age of each in-flight request, oldest first.
     pub inflight_ages: Vec<(Role, Duration)>,
+}
+
+/// Default number of owner slots held back from guest borrowing in `fair` mode.
+pub fn default_min_owner_reserve(parallelism: usize) -> usize {
+    if parallelism >= 2 { 1 } else { 0 }
 }
 
 struct Entry {
@@ -122,6 +132,7 @@ struct Inner {
     guest_limit: usize,
     idle_hold: Duration,
     lend_after: Duration,
+    min_owner_reserve: usize,
 }
 
 enum Pump {
@@ -267,17 +278,17 @@ impl Inner {
         }
     }
 
-    /// Grant waiters while a slot is free. Owner work and an owner still
-    /// uploading both block guests. Guests also wait out `idle_hold` after the
-    /// owner's last request so a gap between the owner's calls does not start
-    /// a guest job.
+    /// Grant waiters while a slot is free. Any owner in flight, queued, or
+    /// still uploading blocks guests. Guests also wait out `idle_hold` after
+    /// the owner's last request so a gap between the owner's calls does not
+    /// start a guest job.
     fn pump_priority(&mut self, now: Instant) -> Pump {
         while self.inflight.len() < self.slots {
             if let Some(entry) = self.pop_ready(Role::Owner) {
                 self.grant(entry, now);
                 continue;
             }
-            if self.has_owner() {
+            if self.has_owner() || self.running(Role::Owner) > 0 {
                 return Pump::Idle;
             }
             if let Some(done) = self.last_owner_done {
@@ -307,11 +318,20 @@ impl Inner {
 
     /// Grant waiters while a slot is free. A side under its share (guests:
     /// half the slots rounded down, the owner: the rest) is served first, so a
-    /// lent slot comes back with the next request that finishes. A free slot
-    /// whose side has nothing queued is lent to the other side once its side
-    /// has been quiet for `lend_after` since its last request finished; a
-    /// side that is uploading a request is not quiet. Neither `idle_hold` nor
-    /// an owner upload holds a guest's own share back here.
+    /// lent slot comes back with the next request that finishes.
+    ///
+    /// Unused slots of the other side's share may be lent once that side has
+    /// been quiet for `lend_after`, subject to three safeguards:
+    /// - An actively running owner (`running(Owner) > 0`) never has its unused
+    ///   share lent to guests (guests still receive their own `share(Guest)`).
+    /// - At least `min_owner_reserve` (clamped to `share(Owner)`) of the
+    ///   owner's share is never lent to guests, capping simultaneous guest
+    ///   slots to `slots - min_owner_reserve.min(share(Owner))` so a returning
+    ///   owner gets immediate admission without waiting on long guest jobs.
+    /// - Queued/uploading entries (`count(lender)`) reserve only `count(lender)`
+    ///   slots of `lender`'s share rather than blocking the entire half.
+    ///
+    /// Neither `idle_hold` nor an owner upload holds a guest's own share back.
     fn pump_fair(&mut self, now: Instant) -> Pump {
         let mut wake: Option<Instant> = None;
         'fill: while self.inflight.len() < self.slots {
@@ -325,10 +345,27 @@ impl Inner {
             }
             for borrower in [Role::Owner, Role::Guest] {
                 let lender = borrower.other();
-                if self.running(lender) >= self.share(lender)
-                    || self.count(lender) > 0
-                    || !self.has_ready(borrower)
-                {
+                let lender_share = self.share(lender);
+                let lender_running = self.running(lender);
+                // Do not strip unused owner slots while the owner is actively running.
+                if lender == Role::Owner && lender_running > 0 {
+                    continue;
+                }
+                if lender_running >= lender_share || !self.has_ready(borrower) {
+                    continue;
+                }
+                let lender_queued = self.count(lender);
+                let lender_reserve = match lender {
+                    Role::Owner => self.min_owner_reserve.min(lender_share),
+                    Role::Guest => 0,
+                };
+                // Hold slots for the lender's running + uploading/queued
+                // requests, plus `min_owner_reserve` for the owner. Only the
+                // remaining slots of `lender_share` are lendable.
+                let lender_keep = (lender_running + lender_queued)
+                    .max(lender_running + lender_reserve)
+                    .min(lender_share);
+                if self.running(borrower) + lender_keep >= self.slots {
                     continue;
                 }
                 // The lender must have been quiet (started and finished nothing)
@@ -364,6 +401,20 @@ impl Inner {
         Ok(std::mem::replace(&mut self.mode, mode))
     }
 
+    fn set_parallelism(&mut self, new_parallelism: usize) -> usize {
+        let clamped = new_parallelism.max(1);
+        let previous = std::mem::replace(&mut self.slots, clamped);
+        if clamped < 2 && self.mode == Mode::Fair {
+            self.mode = Mode::Priority;
+        }
+        previous
+    }
+
+    #[cfg(test)]
+    fn set_min_owner_reserve(&mut self, reserve: usize) -> usize {
+        std::mem::replace(&mut self.min_owner_reserve, reserve)
+    }
+
     fn snapshot(&self, now: Instant) -> Snapshot {
         let inflight_owner = self.running(Role::Owner);
         let mut inflight_ages: Vec<(Role, Duration)> = self
@@ -371,7 +422,7 @@ impl Inner {
             .iter()
             .map(|slot| (slot.role, now.saturating_duration_since(slot.since)))
             .collect();
-        inflight_ages.sort_by(|a, b| b.1.cmp(&a.1));
+        inflight_ages.sort_by_key(|a| std::cmp::Reverse(a.1));
         let inflight_guest = self.inflight.len() - inflight_owner;
         let owner_idle = if inflight_owner > 0 {
             None
@@ -381,6 +432,9 @@ impl Inner {
         };
         Snapshot {
             mode: self.mode,
+            parallelism: self.slots,
+            owner_queue_limit: self.owner_limit,
+            guest_queue_limit: self.guest_limit,
             inflight_owner,
             inflight_guest,
             owner_waiting: self.count(Role::Owner),
@@ -407,6 +461,7 @@ impl Scheduler {
         mode: Mode,
     ) -> Self {
         debug_assert!(slots >= 1, "scheduler needs at least one slot");
+        let slots = slots.max(1);
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 entries: VecDeque::new(),
@@ -420,9 +475,17 @@ impl Scheduler {
                 guest_limit,
                 idle_hold,
                 lend_after,
+                min_owner_reserve: default_min_owner_reserve(slots),
             })),
             notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Builder-style configuration for `min_owner_reserve` (owner slots held
+    /// back from guest borrowing in `fair` mode).
+    pub fn with_min_owner_reserve(self, min_owner_reserve: usize) -> Self {
+        self.lock().min_owner_reserve = min_owner_reserve;
+        self
     }
 
     pub fn try_reserve(&self, role: Role) -> Result<Reservation, QueueFull> {
@@ -439,12 +502,46 @@ impl Scheduler {
         self.lock().snapshot(Instant::now())
     }
 
+    /// Current scheduling mode without allocating a full `Snapshot`.
+    pub fn mode(&self) -> Mode {
+        self.lock().mode
+    }
+
+    /// Current live parallelism (maximum concurrent in-flight slots).
+    pub fn parallelism(&self) -> usize {
+        self.lock().slots
+    }
+
+    /// Current `min_owner_reserve` setting.
+    pub fn min_owner_reserve(&self) -> usize {
+        self.lock().min_owner_reserve
+    }
+
     /// Switch modes now and return the previous one. Requests in flight keep
     /// running; only who gets the next free slot changes.
     pub fn set_mode(&self, mode: Mode) -> Result<Mode, NeedsTwoSlots> {
         let previous = self.lock().set_mode(mode)?;
         self.wake();
         Ok(previous)
+    }
+
+    /// Update the live slot cap (clamped to `>= 1`), wake the pump so newly
+    /// available slots dispatch immediately, and return the previous cap.
+    /// Shrinking below the current in-flight count leaves active requests
+    /// running and pauses new admissions until in-flight drops below the cap.
+    /// If shrunk to `1` while in `Fair` mode, mode falls back to `Priority`.
+    pub fn set_parallelism(&self, new_parallelism: usize) -> usize {
+        let previous = self.lock().set_parallelism(new_parallelism);
+        self.wake();
+        previous
+    }
+
+    /// Update `min_owner_reserve`, wake the pump, and return the previous value.
+    #[cfg(test)]
+    pub fn set_min_owner_reserve(&self, reserve: usize) -> usize {
+        let previous = self.lock().set_min_owner_reserve(reserve);
+        self.wake();
+        previous
     }
 
     pub fn spawn_pump(&self) {
@@ -610,6 +707,7 @@ mod tests {
             guest_limit,
             idle_hold: Duration::from_secs(45),
             lend_after: Duration::from_secs(5),
+            min_owner_reserve: default_min_owner_reserve(slots),
         };
         (inner, now)
     }
@@ -910,8 +1008,9 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_borrows_the_owners_quiet_share_too() {
+    fn a_guest_borrows_the_owners_quiet_share_when_reserve_is_zero() {
         let (mut inner, now) = fair(2);
+        inner.min_owner_reserve = 0;
         inner.last_owner_done = Some(now);
         let first = inner.try_reserve(Role::Guest).unwrap();
         let mut first_rx = ready(&mut inner, first);
@@ -1073,38 +1172,428 @@ mod tests {
     }
 
     #[test]
-    fn fair_mode_waits_lend_after_from_the_lenders_latest_start() {
-        // Three slots: the owner's share is two. The owner has just started its
-        // first request ever, so its second slot is not lent at once.
-        let (mut inner, now) = fair(3);
-        let owner = inner.try_reserve(Role::Owner).unwrap();
-        let mut owner_rx = ready(&mut inner, owner);
+    fn fair_mode_waits_lend_after_from_the_guests_latest_start() {
+        // Four slots: guest share is two, owner share is two. A single guest
+        // has just started, so its unused second slot is not lent to the owner
+        // until `lend_after` has elapsed.
+        let (mut inner, now) = fair(4);
+        let guest = inner.try_reserve(Role::Guest).unwrap();
+        let mut guest_rx = ready(&mut inner, guest);
         inner.pump(now);
-        assert!(owner_rx.try_recv().is_ok());
+        assert!(guest_rx.try_recv().is_ok());
 
-        let mut guests = Vec::new();
-        for _ in 0..3 {
-            let id = inner.try_reserve(Role::Guest).unwrap();
-            guests.push(ready(&mut inner, id));
+        let mut owners = Vec::new();
+        for _ in 0..4 {
+            let id = inner.try_reserve(Role::Owner).unwrap();
+            owners.push(ready(&mut inner, id));
         }
         match inner.pump(now + Duration::from_secs(1)) {
             Pump::Sleep(left) => assert_eq!(left, Duration::from_secs(4)),
             Pump::Idle => panic!("expected a timer for the loan"),
         }
-        let granted = |guests: &mut Vec<oneshot::Receiver<()>>| {
-            guests
-                .iter_mut()
-                .filter_map(|rx| rx.try_recv().ok())
-                .count()
+        let granted = |rxs: &mut Vec<oneshot::Receiver<()>>| {
+            rxs.iter_mut().filter_map(|rx| rx.try_recv().ok()).count()
         };
-        assert_eq!(granted(&mut guests), 1, "only the guest share at first");
+        assert_eq!(granted(&mut owners), 2, "only the owner share at first");
         inner.pump(now + Duration::from_secs(5));
         assert_eq!(
-            granted(&mut guests),
+            granted(&mut owners),
             1,
-            "the owner's quiet second slot is lent"
+            "the guest's quiet second slot is lent to the owner"
         );
-        assert_eq!(roles(&inner), vec![Role::Owner, Role::Guest, Role::Guest]);
+        assert_eq!(
+            roles(&inner),
+            vec![Role::Guest, Role::Owner, Role::Owner, Role::Owner]
+        );
+    }
+
+    #[test]
+    fn priority_mode_blocks_guests_while_owner_is_running_on_startup() {
+        // Startup: last_owner_done == None, 4 slots, 1 owner actively running.
+        // Guests must NOT be admitted into slots 2..4 while the owner runs.
+        let (mut inner, now) = scheduler_with(4, 4);
+        let owner = inner.try_reserve(Role::Owner).unwrap();
+        let mut owner_rx = ready(&mut inner, owner);
+        assert!(matches!(inner.pump(now), Pump::Idle));
+        assert!(owner_rx.try_recv().is_ok());
+        assert_eq!(inner.last_owner_done, None);
+
+        let guest = inner.try_reserve(Role::Guest).unwrap();
+        let mut guest_rx = ready(&mut inner, guest);
+        assert!(matches!(inner.pump(now), Pump::Idle));
+        assert!(guest_rx.try_recv().is_err());
+        assert!(matches!(
+            inner.pump(now + Duration::from_secs(120)),
+            Pump::Idle
+        ));
+        assert!(guest_rx.try_recv().is_err());
+        assert_eq!(roles(&inner), vec![Role::Owner]);
+    }
+
+    #[test]
+    fn priority_mode_blocks_guests_during_long_owner_prefill_past_idle_hold() {
+        let (mut inner, now) = scheduler_with(4, 4);
+        // Owner #1 finishes at t=0, setting last_owner_done = Some(0).
+        let first = inner.try_reserve(Role::Owner).unwrap();
+        let mut first_rx = ready(&mut inner, first);
+        inner.pump(now);
+        assert!(first_rx.try_recv().is_ok());
+        release_any(&mut inner, Role::Owner, now);
+
+        // Owner #2 starts at t=10s and stays in-flight past t=55s (> 45s after t=0).
+        let t10 = now + Duration::from_secs(10);
+        let second = inner.try_reserve(Role::Owner).unwrap();
+        let mut second_rx = ready(&mut inner, second);
+        inner.pump(t10);
+        assert!(second_rx.try_recv().is_ok());
+
+        let guest = inner.try_reserve(Role::Guest).unwrap();
+        let mut guest_rx = ready(&mut inner, guest);
+        // At t=60s (60s after last_owner_done, 50s into owner #2's prefill),
+        // guest must still be blocked because an owner is actively running.
+        let t60 = now + Duration::from_secs(60);
+        assert!(matches!(inner.pump(t60), Pump::Idle));
+        assert!(guest_rx.try_recv().is_err());
+        assert_eq!(roles(&inner), vec![Role::Owner]);
+
+        // Owner #2 finishes at t=100s; idle_hold now runs from t=100s to t=145s.
+        let t100 = now + Duration::from_secs(100);
+        release_any(&mut inner, Role::Owner, t100);
+        match inner.pump(t100 + Duration::from_secs(10)) {
+            Pump::Sleep(left) => assert_eq!(left, Duration::from_secs(35)),
+            Pump::Idle => panic!("expected idle_hold sleep after owner finished"),
+        }
+        assert!(guest_rx.try_recv().is_err());
+
+        assert!(matches!(
+            inner.pump(t100 + Duration::from_secs(45)),
+            Pump::Idle
+        ));
+        assert!(guest_rx.try_recv().is_ok());
+        assert_eq!(roles(&inner), vec![Role::Guest]);
+    }
+
+    #[test]
+    fn fair_mode_does_not_strip_slots_from_an_actively_running_owner() {
+        let (mut inner, now) = scheduler_with(8, 16);
+        inner.owner_limit = 16;
+        inner.set_mode(Mode::Fair).unwrap();
+
+        // Owner runs 1 long request (e.g., 72s prefill).
+        let owner = inner.try_reserve(Role::Owner).unwrap();
+        let mut owner_rx = ready(&mut inner, owner);
+        inner.pump(now);
+        assert!(owner_rx.try_recv().is_ok());
+
+        // 8 guests arrive.
+        let mut guests = Vec::new();
+        for _ in 0..8 {
+            let id = inner.try_reserve(Role::Guest).unwrap();
+            guests.push(ready(&mut inner, id));
+        }
+
+        // Even 60s into the owner's request (well past lend_after = 5s), guests
+        // get only their own 4 fair-share slots, never the owner's 3 unused slots.
+        assert!(matches!(
+            inner.pump(now + Duration::from_secs(60)),
+            Pump::Idle
+        ));
+        let mut granted_count = guests
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(granted_count, 4);
+        assert_eq!(inner.running(Role::Owner), 1);
+        assert_eq!(inner.running(Role::Guest), 4);
+
+        // Once the owner finishes at t=72s, lend_after runs from t=72s.
+        let t72 = now + Duration::from_secs(72);
+        release_any(&mut inner, Role::Owner, t72);
+        match inner.pump(t72 + Duration::from_secs(1)) {
+            Pump::Sleep(left) => assert_eq!(left, Duration::from_secs(4)),
+            Pump::Idle => panic!("expected lend_after timer after owner finished"),
+        }
+        assert_eq!(inner.running(Role::Guest), 4);
+
+        // At t=77s (5s after owner finished), guests borrow 3 slots (total 7),
+        // still leaving min_owner_reserve = 1 slot free for a returning owner.
+        assert!(matches!(
+            inner.pump(t72 + Duration::from_secs(5)),
+            Pump::Idle
+        ));
+        granted_count += guests
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(granted_count, 7);
+        assert_eq!(inner.running(Role::Guest), 7);
+    }
+
+    #[test]
+    fn fair_mode_min_owner_reserve_keeps_slot_free_for_returning_owner() {
+        let (mut inner, now) = scheduler_with(8, 16);
+        inner.owner_limit = 16;
+        inner.set_mode(Mode::Fair).unwrap();
+        assert_eq!(inner.min_owner_reserve, 1);
+
+        // Owner finished 10s ago (past lend_after = 5s).
+        inner.last_owner_done = Some(now);
+        let t10 = now + Duration::from_secs(10);
+
+        let mut guests = Vec::new();
+        for _ in 0..8 {
+            let id = inner.try_reserve(Role::Guest).unwrap();
+            guests.push(ready(&mut inner, id));
+        }
+        assert!(matches!(inner.pump(t10), Pump::Idle));
+        let granted = guests
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(granted, 7, "guests capped at parallelism - min_owner_reserve");
+        assert_eq!(inner.running(Role::Guest), 7);
+
+        // Returning owner gets the reserved 8th slot immediately with 0ms wait.
+        let owner = inner.try_reserve(Role::Owner).unwrap();
+        let mut owner_rx = ready(&mut inner, owner);
+        assert!(matches!(inner.pump(t10), Pump::Idle));
+        assert!(owner_rx.try_recv().is_ok());
+        assert_eq!(inner.running(Role::Owner), 1);
+        assert_eq!(inner.running(Role::Guest), 7);
+    }
+
+    #[test]
+    fn fair_mode_min_owner_reserve_clamps_to_owner_share_and_protects_guest_share() {
+        let (mut inner, now) = scheduler_with(4, 8);
+        inner.owner_limit = 8;
+        inner.set_mode(Mode::Fair).unwrap();
+        // Reserve larger than owner's share (2) must not eat into guest's share (2).
+        inner.min_owner_reserve = 10;
+
+        let mut guests = Vec::new();
+        for _ in 0..4 {
+            let id = inner.try_reserve(Role::Guest).unwrap();
+            guests.push(ready(&mut inner, id));
+        }
+        assert!(matches!(inner.pump(now), Pump::Idle));
+        let granted = guests
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(granted, 2, "guests always receive their full fair share");
+        assert_eq!(inner.running(Role::Guest), 2);
+    }
+
+    #[test]
+    fn fair_mode_two_slots_default_reserve_keeps_owner_slot_free() {
+        let (mut inner, now) = fair(2);
+        assert_eq!(inner.min_owner_reserve, 1);
+        inner.last_owner_done = Some(now);
+        let a = inner.try_reserve(Role::Guest).unwrap();
+        let mut a_rx = ready(&mut inner, a);
+        let b = inner.try_reserve(Role::Guest).unwrap();
+        let mut b_rx = ready(&mut inner, b);
+
+        assert!(matches!(
+            inner.pump(now + Duration::from_secs(60)),
+            Pump::Idle
+        ));
+        assert!(a_rx.try_recv().is_ok());
+        assert!(b_rx.try_recv().is_err());
+
+        let owner = inner.try_reserve(Role::Owner).unwrap();
+        let mut owner_rx = ready(&mut inner, owner);
+        assert!(matches!(
+            inner.pump(now + Duration::from_secs(60)),
+            Pump::Idle
+        ));
+        assert!(owner_rx.try_recv().is_ok());
+        assert_eq!(roles(&inner), vec![Role::Guest, Role::Owner]);
+    }
+
+    #[test]
+    fn fair_mode_slow_guest_upload_reserves_only_one_slot() {
+        let (mut inner, now) = scheduler_with(8, 16);
+        inner.owner_limit = 16;
+        inner.set_mode(Mode::Fair).unwrap();
+
+        // 1 guest slowly uploading (EntryState::Reading).
+        let slow_guest = inner.try_reserve(Role::Guest).unwrap();
+
+        // 8 owners are ready.
+        let mut owners = Vec::new();
+        for _ in 0..8 {
+            let id = inner.try_reserve(Role::Owner).unwrap();
+            owners.push(ready(&mut inner, id));
+        }
+
+        // Owner gets its 4 slots + borrows 3 of the 4 guest slots = 7 total.
+        // Exactly 1 slot stays reserved for the 1 slow-uploading guest.
+        assert!(matches!(inner.pump(now), Pump::Idle));
+        let granted = owners
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(granted, 7);
+        assert_eq!(inner.running(Role::Owner), 7);
+
+        // When the slow guest finishes uploading, it takes the reserved 8th slot.
+        let mut guest_rx = ready(&mut inner, slow_guest);
+        assert!(matches!(inner.pump(now), Pump::Idle));
+        assert!(guest_rx.try_recv().is_ok());
+        assert_eq!(inner.running(Role::Guest), 1);
+        assert_eq!(inner.running(Role::Owner), 7);
+    }
+
+    #[test]
+    fn fair_mode_slow_owner_uploads_reserve_exact_count_above_min_reserve() {
+        let (mut inner, now) = scheduler_with(8, 16);
+        inner.owner_limit = 16;
+        inner.set_mode(Mode::Fair).unwrap();
+        assert_eq!(inner.min_owner_reserve, 1);
+
+        // 2 owners slowly uploading (EntryState::Reading).
+        let _owner1 = inner.try_reserve(Role::Owner).unwrap();
+        let _owner2 = inner.try_reserve(Role::Owner).unwrap();
+
+        let mut guests = Vec::new();
+        for _ in 0..8 {
+            let id = inner.try_reserve(Role::Guest).unwrap();
+            guests.push(ready(&mut inner, id));
+        }
+
+        // Guests get 4 (own share) + 2 borrowed = 6, reserving 2 for the 2 uploads.
+        assert!(matches!(inner.pump(now), Pump::Idle));
+        let granted = guests
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(granted, 6);
+        assert_eq!(inner.running(Role::Guest), 6);
+    }
+
+    #[test]
+    fn set_parallelism_shrinks_gracefully_and_clamps_zero_to_one() {
+        let (mut inner, now) = scheduler_with(4, 8);
+        inner.owner_limit = 8;
+        inner.set_mode(Mode::Fair).unwrap();
+
+        // Fill all 4 slots (2 owner, 2 guest).
+        let mut rxs = Vec::new();
+        for role in [Role::Owner, Role::Owner, Role::Guest, Role::Guest] {
+            let id = inner.try_reserve(role).unwrap();
+            rxs.push(ready(&mut inner, id));
+        }
+        inner.pump(now);
+        assert_eq!(inner.inflight.len(), 4);
+
+        // Shrink cap to 2 while 4 are in flight: none are dropped, waiter stays queued.
+        assert_eq!(inner.set_parallelism(2), 4);
+        assert_eq!(inner.slots, 2);
+        assert_eq!(inner.mode, Mode::Fair);
+        let waiter = inner.try_reserve(Role::Owner).unwrap();
+        let mut waiter_rx = ready(&mut inner, waiter);
+        inner.pump(now);
+        assert_eq!(inner.inflight.len(), 4);
+        assert!(waiter_rx.try_recv().is_err());
+
+        // Releasing 2 drops inflight to 2 (still == cap), so waiter still waits.
+        release_any(&mut inner, Role::Guest, now);
+        release_any(&mut inner, Role::Guest, now);
+        inner.pump(now);
+        assert!(waiter_rx.try_recv().is_err());
+
+        // Releasing 1 more drops inflight to 1 (< 2). Because the guests just
+        // finished at `now` and the owner already holds its 1 fair-share slot,
+        // the waiting owner waits `lend_after` (5s) before borrowing the guest slot.
+        release_any(&mut inner, Role::Owner, now);
+        assert!(matches!(inner.pump(now), Pump::Sleep(d) if d == Duration::from_secs(5)));
+        assert!(waiter_rx.try_recv().is_err());
+
+        inner.pump(now + Duration::from_secs(5));
+        assert!(waiter_rx.try_recv().is_ok());
+        assert_eq!(inner.inflight.len(), 2);
+
+        // Shrinking to 0 clamps to 1 and falls back Fair -> Priority.
+        assert_eq!(inner.set_parallelism(0), 2);
+        assert_eq!(inner.slots, 1);
+        assert_eq!(inner.mode, Mode::Priority);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_set_parallelism_wakes_pump_and_dispatches_immediately() {
+        let scheduler = Scheduler::new(
+            4,
+            4,
+            Duration::from_secs(45),
+            Duration::from_secs(5),
+            1,
+            Mode::Priority,
+        );
+        scheduler.spawn_pump();
+        let watch = crate::net::ConnWatch::new();
+
+        let p1 = scheduler
+            .try_reserve(Role::Owner)
+            .unwrap()
+            .admit(&watch)
+            .await
+            .unwrap();
+        let r2 = scheduler.try_reserve(Role::Owner).unwrap();
+        let r3 = scheduler.try_reserve(Role::Owner).unwrap();
+        let mut a2 = Box::pin(r2.admit(&watch));
+        let mut a3 = Box::pin(r3.admit(&watch));
+
+        // Both wait because parallelism == 1.
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut a2)
+            .await
+            .is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut a3)
+            .await
+            .is_err());
+
+        // Raising parallelism to 3 wakes pump_loop and admits both immediately.
+        assert_eq!(scheduler.set_parallelism(3), 1);
+        assert_eq!(scheduler.parallelism(), 3);
+        let p2 = tokio::time::timeout(Duration::from_secs(2), a2)
+            .await
+            .expect("second owner was not dispatched after set_parallelism(3)")
+            .unwrap();
+        let p3 = tokio::time::timeout(Duration::from_secs(2), a3)
+            .await
+            .expect("third owner was not dispatched after set_parallelism(3)")
+            .unwrap();
+
+        let snap = scheduler.snapshot();
+        assert_eq!(snap.parallelism, 3);
+        assert_eq!(snap.owner_queue_limit, 4);
+        assert_eq!(snap.guest_queue_limit, 4);
+        assert_eq!(snap.inflight_owner, 3);
+        assert_eq!(scheduler.mode(), Mode::Priority);
+        drop((p1, p2, p3));
+    }
+
+    #[test]
+    fn lightweight_getters_and_with_min_owner_reserve_work() {
+        let scheduler = Scheduler::new(
+            16,
+            8,
+            Duration::from_secs(45),
+            Duration::from_secs(5),
+            8,
+            Mode::Fair,
+        )
+        .with_min_owner_reserve(2);
+        assert_eq!(scheduler.mode(), Mode::Fair);
+        assert_eq!(scheduler.parallelism(), 8);
+        assert_eq!(scheduler.min_owner_reserve(), 2);
+        assert_eq!(scheduler.set_min_owner_reserve(3), 2);
+        assert_eq!(scheduler.min_owner_reserve(), 3);
+        let snap = scheduler.snapshot();
+        assert_eq!(snap.mode, Mode::Fair);
+        assert_eq!(snap.parallelism, 8);
+        assert_eq!(snap.owner_queue_limit, 16);
+        assert_eq!(snap.guest_queue_limit, 8);
     }
 
     #[test]

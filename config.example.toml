@@ -20,7 +20,14 @@ upstream = "http://127.0.0.1:8080"
 # How many requests the server runs at once (llama.cpp: --parallel / -np). Set it
 # to exactly the server's slot count: higher and the server queues requests
 # itself (first come, first served, so priority is lost); lower wastes slots.
+# Adjust while running with scripts/gateway-parallelism.
 parallelism = 1
+
+# Owner slots held back from guest borrowing in "fair" mode so a returning owner
+# does not wait for a full guest burst to drain. Defaults to 1 when
+# parallelism >= 2 (0 when parallelism == 1); clamped to the owner's fair share.
+# Set to 0 to allow guests to borrow all idle owner slots.
+# min_owner_reserve = 1
 
 # "priority": the owner takes every free slot first; guests run only when no
 # owner request is running or waiting and idle_hold_secs have passed since the
